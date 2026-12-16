@@ -2,7 +2,45 @@ name: CI
 on: [push, pull_request]
 jobs:
   native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: ${{ matrix.os == 'windows-latest' && 'msys2 {0}' || 'bash' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: stdlib
+      - uses: msys2/setup-msys2@v2
+        if: runner.os == 'Windows'
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja
+      - name: Read pinned runtime revision
+        id: runtime
+        run: |
+          revision=$(sed -n 's/^set(FORGE_RUNTIME_REVISION "\(.*\)")/\1/p' stdlib/cmake/dependencies.cmake)
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: forge-language/forge-runtime
+          ref: ${{ steps.runtime.outputs.revision }}
+          path: runtime
+      - run: cmake -G Ninja -S stdlib -B build -DCMAKE_BUILD_TYPE=Release -DFORGE_RUNTIME_SOURCE_DIR="$GITHUB_WORKSPACE/runtime"
+      - run: cmake --build build -j2
+      - run: ctest --test-dir build --output-on-failure
+      - run: cmake --install build --prefix "$GITHUB_WORKSPACE/install"
+  sanitize:
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: ["address,undefined", thread]
     runs-on: ubuntu-latest
+    env:
+      TSAN_OPTIONS: ${{ matrix.sanitizer == 'thread' && 'halt_on_error=1' || '' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -17,7 +55,6 @@ jobs:
           repository: forge-language/forge-runtime
           ref: ${{ steps.runtime.outputs.revision }}
           path: runtime
-      - run: cmake -S stdlib -B build -DCMAKE_BUILD_TYPE=Release -DFORGE_RUNTIME_SOURCE_DIR="$GITHUB_WORKSPACE/runtime"
+      - run: cmake -G Ninja -S stdlib -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DFORGE_SANITIZE=${{ matrix.sanitizer }} -DFORGE_RUNTIME_SOURCE_DIR="$GITHUB_WORKSPACE/runtime"
       - run: cmake --build build -j2
       - run: ctest --test-dir build --output-on-failure
-      - run: cmake --install build --prefix "$GITHUB_WORKSPACE/install"
