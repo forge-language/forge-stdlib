@@ -143,6 +143,42 @@ static wchar_t *command_line(const os_command_t *command) {
 
 static int64_t command_run(os_command_t *command);
 
+#ifndef _WIN32
+static int spawn_path(pid_t *child, const char *path, char **argv) {
+    int rc;
+    do { rc = posix_spawn(child, path, NULL, NULL, argv, environ); } while (rc == EINTR);
+    return rc;
+}
+
+/* posix_spawnp may run ENOEXEC files through /bin/sh (macOS libc does; glibc
+ * does not). Resolve PATH here and use posix_spawn, which never falls back, so
+ * a shebang-less file fails the same way on every POSIX platform. */
+static int spawn_no_shell(pid_t *child, char **argv) {
+    const char *name = argv[0];
+    if (!*name) return ENOENT;
+    if (strchr(name, '/')) return spawn_path(child, name, argv);
+    const char *path = getenv("PATH");
+    if (!path || !*path) path = "/usr/bin:/bin";
+    size_t name_len = strlen(name);
+    int result = ENOENT;
+    for (const char *dir = path;; dir++) {
+        const char *end = strchr(dir, ':');
+        size_t dir_len = end ? (size_t)(end - dir) : strlen(dir);
+        char *full = malloc(dir_len + name_len + 3);
+        if (!full) return ENOMEM;
+        if (dir_len) memcpy(full, dir, dir_len); else full[dir_len++] = '.';
+        full[dir_len] = '/';
+        memcpy(full + dir_len + 1, name, name_len + 1);
+        int rc = spawn_path(child, full, argv);
+        free(full);
+        if (rc != ENOENT && rc != ENOTDIR && rc != EACCES) return rc;
+        if (rc == EACCES) result = EACCES;
+        if (!end) return result;
+        dir = end;
+    }
+}
+#endif
+
 int64_t fr_os_command_run(int64_t handle) {
     os_command_t *command = fr_handle_pin(handle, FR_HANDLE_COMMAND);
     if (!command) return 126;
@@ -170,11 +206,8 @@ static int64_t command_run(os_command_t *command) {
     return (int64_t)code;
 #else
     pid_t child;
-    int rc;
-    do {
-        rc = posix_spawnp(&child, command->argv[0], NULL, NULL, command->argv, environ);
-    } while (rc == EINTR);
-    if (rc != 0) return rc == ENOENT ? 127 : 126;
+    int rc = spawn_no_shell(&child, command->argv);
+    if (rc != 0) return rc == ENOENT || rc == ENOTDIR ? 127 : 126;
     int status;
     pid_t waited;
     do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);

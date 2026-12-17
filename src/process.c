@@ -227,6 +227,15 @@ int64_t fr_proc_watch_termination(void) {
 int64_t fr_proc_termination_requested(void) { return termination_requested; }
 
 
+/* Killing a group whose only member is the unreaped (zombie) leader fails with
+ * ESRCH on Linux but EPERM on Darwin (xnu killpg1: nothing signalable found). */
+static int group_already_gone(int error) {
+#if defined(__APPLE__)
+    if (error == EPERM) return 1;
+#endif
+    return error == ESRCH;
+}
+
 static fr_async_job *async_find(int64_t handle) {
     if (handle <= 0) return NULL;
     for (int i = 0; i < FR_ASYNC_JOBS; i++)
@@ -309,7 +318,7 @@ int64_t fr_proc_cancel(int64_t handle) {
     if (!job) return 0;
     if (!job->reaped) {
         if (!job->error) job->error = 3;
-        if (kill(-job->pid, SIGKILL) != 0 && errno != ESRCH) return 0;
+        if (kill(-job->pid, SIGKILL) != 0 && !group_already_gone(errno)) return 0;
     }
     return 1;
 }
@@ -354,7 +363,7 @@ int64_t fr_proc_poll(int64_t handle) {
         if (observed == 0 && info.si_pid == job->pid) {
             /* The unreaped leader still reserves its PID/PGID. Kill remaining
              * owned group members before reaping, never after PID reuse. */
-            if (kill(-job->pid, SIGKILL) != 0 && errno != ESRCH) job->error = 4;
+            if (kill(-job->pid, SIGKILL) != 0 && !group_already_gone(errno)) job->error = 4;
             int raw = 0;
             pid_t result = waitpid(job->pid, &raw, WNOHANG);
             if (result == job->pid) {
