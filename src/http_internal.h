@@ -39,6 +39,10 @@ fr_http_server_state_t *fr_http_state(int64_t server);
 
 size_t fr_http_parse_request_line(const char *buf, size_t len, char *method, size_t method_cap,
                                   char *path, size_t path_cap);
+/* raw[0..header_len) ends with the blank line "\r\n\r\n". Parses the request
+ * line and header fields; *body_len receives Content-Length (0 if absent). */
+int fr_http_parse_head(const char *raw, size_t header_len, char *method, size_t method_cap,
+                       char *path, size_t path_cap, size_t *body_len);
 
 int fr_http_discard_headers(int client);
 int fr_http_send_prepared(int client, fr_http_server_state_t *srv);

@@ -391,13 +391,19 @@ static int parse_header_fields(const char *p, const char *end, size_t *out_len) 
  * Content-Length says there is more body than that, the remainder is read
  * from fd (which already has the idle-read timeout set on it). Returns -1,
  * with no arena left allocated, unless the whole request was received. */
+int fr_http_parse_head(const char *raw, size_t header_len, char *method, size_t method_cap,
+                       char *path, size_t path_cap, size_t *body_len) {
+    size_t line_len = fr_http_parse_request_line(raw, header_len, method, method_cap, path, path_cap);
+    if (line_len == 0 || parse_header_fields(raw + line_len, raw + header_len - 2, body_len) < 0)
+        return -1;
+    return 0;
+}
+
 static int parse_http_request(int fd, const char *raw, size_t total_len,
                               size_t header_len, fr_http_req_t *req) {
     size_t want = 0;
-    size_t line_len = fr_http_parse_request_line(raw, header_len, req->method, sizeof(req->method),
-                                                 req->path, sizeof(req->path));
-    if (line_len == 0 ||
-        parse_header_fields(raw + line_len, raw + header_len - 2, &want) < 0)
+    if (fr_http_parse_head(raw, header_len, req->method, sizeof(req->method),
+                           req->path, sizeof(req->path), &want) < 0)
         return -1;
     if (want == 0) return 0;
 

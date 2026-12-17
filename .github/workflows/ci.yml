@@ -58,3 +58,33 @@ jobs:
       - run: cmake -G Ninja -S stdlib -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DFORGE_SANITIZE=${{ matrix.sanitizer }} -DFORGE_RUNTIME_SOURCE_DIR="$GITHUB_WORKSPACE/runtime"
       - run: cmake --build build -j2
       - run: ctest --test-dir build --output-on-failure
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: stdlib
+      - name: Read pinned runtime revision
+        id: runtime
+        run: |
+          revision=$(sed -n 's/^set(FORGE_RUNTIME_REVISION "\(.*\)")/\1/p' stdlib/cmake/dependencies.cmake)
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: forge-language/forge-runtime
+          ref: ${{ steps.runtime.outputs.revision }}
+          path: runtime
+      - run: cmake -S stdlib -B build -DCMAKE_C_COMPILER=clang -DCMAKE_BUILD_TYPE=RelWithDebInfo -DFORGE_FUZZ=ON -DBUILD_TESTING=OFF -DFORGE_RUNTIME_SOURCE_DIR="$GITHUB_WORKSPACE/runtime"
+      - run: cmake --build build --target fuzz_json fuzz_http_request fuzz_http_client_prepare -j2
+      - name: Fuzz each target for 60 seconds
+        run: |
+          for target in fuzz_json fuzz_http_request fuzz_http_client_prepare; do
+            mkdir -p "$RUNNER_TEMP/$target"
+            cp "stdlib/tests/fuzz/corpus/$target"/* "$RUNNER_TEMP/$target/"
+            build/bin/$target "$RUNNER_TEMP/$target" -max_total_time=60 -artifact_prefix="$RUNNER_TEMP/$target-"
+          done
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-crashes
+          path: ${{ runner.temp }}/fuzz_*-crash-*
