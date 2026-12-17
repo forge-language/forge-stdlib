@@ -4,6 +4,7 @@
 #endif
 #include "forge/os.h"
 #include "forge/arena.h"
+#include "os_internal.h"
 #include <errno.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -13,6 +14,7 @@
 #include <windows.h>
 #include <wchar.h>
 #else
+#include <fcntl.h>
 #include <spawn.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -141,22 +143,22 @@ static wchar_t *command_line(const os_command_t *command) {
 }
 #endif
 
-static int64_t command_run(os_command_t *command);
-
 #ifndef _WIN32
-static int spawn_path(pid_t *child, const char *path, char **argv) {
+static int spawn_path(pid_t *child, const char *path, char **argv,
+                      const posix_spawn_file_actions_t *actions) {
     int rc;
-    do { rc = posix_spawn(child, path, NULL, NULL, argv, environ); } while (rc == EINTR);
+    do { rc = posix_spawn(child, path, actions, NULL, argv, environ); } while (rc == EINTR);
     return rc;
 }
 
 /* posix_spawnp may run ENOEXEC files through /bin/sh (macOS libc does; glibc
  * does not). Resolve PATH here and use posix_spawn, which never falls back, so
  * a shebang-less file fails the same way on every POSIX platform. */
-static int spawn_no_shell(pid_t *child, char **argv) {
+static int spawn_no_shell(pid_t *child, char **argv,
+                          const posix_spawn_file_actions_t *actions) {
     const char *name = argv[0];
     if (!*name) return ENOENT;
-    if (strchr(name, '/')) return spawn_path(child, name, argv);
+    if (strchr(name, '/')) return spawn_path(child, name, argv, actions);
     const char *path = getenv("PATH");
     if (!path || !*path) path = "/usr/bin:/bin";
     size_t name_len = strlen(name);
@@ -169,7 +171,7 @@ static int spawn_no_shell(pid_t *child, char **argv) {
         if (dir_len) memcpy(full, dir, dir_len); else full[dir_len++] = '.';
         full[dir_len] = '/';
         memcpy(full + dir_len + 1, name, name_len + 1);
-        int rc = spawn_path(child, full, argv);
+        int rc = spawn_path(child, full, argv, actions);
         free(full);
         if (rc != ENOENT && rc != ENOTDIR && rc != EACCES) return rc;
         if (rc == EACCES) result = EACCES;
@@ -179,34 +181,95 @@ static int spawn_no_shell(pid_t *child, char **argv) {
 }
 #endif
 
-int64_t fr_os_command_run(int64_t handle) {
-    os_command_t *command = fr_handle_pin(handle, FR_HANDLE_COMMAND);
-    if (!command) return 126;
-    int64_t result = command_run(command);
-    fr_handle_unpin(handle);
-    return result;
+/* Keeps the first cap - 1 bytes and drains the rest so the child never blocks. */
+static void capture_append(char *out, size_t cap, size_t *len, const char *buf, size_t n) {
+    size_t room = cap - 1 - *len;
+    if (n > room) n = room;
+    memcpy(out + *len, buf, n);
+    *len += n;
 }
 
-static int64_t command_run(os_command_t *command) {
+/* out == NULL inherits stdout; otherwise stdout is captured NUL-terminated. */
+static int64_t command_exec(os_command_t *command, char *out, size_t cap) {
+    size_t len = 0;
+    if (out) out[0] = '\0';
 #ifdef _WIN32
     wchar_t *line = command_line(command);
     if (!line) return 126;
+    HANDLE read_end = NULL, write_end = NULL;
+    SECURITY_ATTRIBUTES inherit = {sizeof(inherit), NULL, TRUE};
+    if (out && (!CreatePipe(&read_end, &write_end, &inherit, 0) ||
+                !SetHandleInformation(read_end, HANDLE_FLAG_INHERIT, 0))) {
+        if (read_end) CloseHandle(read_end);
+        if (write_end) CloseHandle(write_end);
+        free(line);
+        return 126;
+    }
     STARTUPINFOW startup = {0};
     PROCESS_INFORMATION process = {0};
     startup.cb = sizeof(startup);
-    BOOL ok = CreateProcessW(NULL, line, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &process);
+    if (out) {
+        startup.dwFlags = STARTF_USESTDHANDLES;
+        startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+        startup.hStdOutput = write_end;
+        startup.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    }
+    BOOL ok = CreateProcessW(NULL, line, NULL, NULL, out != NULL, 0, NULL, NULL, &startup, &process);
     DWORD error = ok ? 0 : GetLastError();
     free(line);
-    if (!ok) return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? 127 : 126;
+    if (write_end) CloseHandle(write_end);
+    if (!ok) {
+        if (read_end) CloseHandle(read_end);
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? 127 : 126;
+    }
     CloseHandle(process.hThread);
+    if (out) {
+        char buf[4096];
+        DWORD n;
+        while (ReadFile(read_end, buf, sizeof(buf), &n, NULL) && n > 0)
+            capture_append(out, cap, &len, buf, n);
+        out[len] = '\0';
+        CloseHandle(read_end);
+    }
     DWORD code = 126;
     if (WaitForSingleObject(process.hProcess, INFINITE) == WAIT_OBJECT_0)
         GetExitCodeProcess(process.hProcess, &code);
     CloseHandle(process.hProcess);
     return (int64_t)code;
 #else
+    int pipefd[2] = {-1, -1};
+    posix_spawn_file_actions_t actions;
+    if (out) {
+        /* Close-on-exec keeps concurrent spawns from inheriting the write end;
+         * dup2 in the child clears the flag on its stdout. */
+        if (pipe(pipefd) != 0) return 126;
+        if (fcntl(pipefd[0], F_SETFD, FD_CLOEXEC) < 0 || fcntl(pipefd[1], F_SETFD, FD_CLOEXEC) < 0 ||
+            posix_spawn_file_actions_init(&actions) != 0) {
+            close(pipefd[0]); close(pipefd[1]);
+            return 126;
+        }
+        if (posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO) != 0) {
+            posix_spawn_file_actions_destroy(&actions);
+            close(pipefd[0]); close(pipefd[1]);
+            return 126;
+        }
+    }
     pid_t child;
-    int rc = spawn_no_shell(&child, command->argv);
+    int rc = spawn_no_shell(&child, command->argv, out ? &actions : NULL);
+    if (out) {
+        posix_spawn_file_actions_destroy(&actions);
+        close(pipefd[1]);
+        if (rc == 0) {
+            char buf[4096];
+            ssize_t n;
+            do {
+                n = read(pipefd[0], buf, sizeof(buf));
+                if (n > 0) capture_append(out, cap, &len, buf, (size_t)n);
+            } while (n > 0 || (n < 0 && errno == EINTR));
+            out[len] = '\0';
+        }
+        close(pipefd[0]);
+    }
     if (rc != 0) return rc == ENOENT || rc == ENOTDIR ? 127 : 126;
     int status;
     pid_t waited;
@@ -216,6 +279,22 @@ static int64_t command_run(os_command_t *command) {
     if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
     return 126;
 #endif
+}
+
+static int64_t command_run_pinned(int64_t handle, char *out, size_t cap) {
+    os_command_t *command = fr_handle_pin(handle, FR_HANDLE_COMMAND);
+    if (!command) return 126;
+    int64_t result = command_exec(command, out, cap);
+    fr_handle_unpin(handle);
+    return result;
+}
+
+int64_t fr_os_command_run(int64_t handle) {
+    return command_run_pinned(handle, NULL, 0);
+}
+
+int64_t fr_os_command_capture(int64_t handle, char *out, size_t cap) {
+    return command_run_pinned(handle, out, cap);
 }
 
 char *fr_os_temp_file(void) {

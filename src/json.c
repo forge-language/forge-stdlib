@@ -84,53 +84,6 @@ static char *json_decode_string(const char *start, const char *end) {
     *write = '\0'; errno = 0; return out;
 }
 
-static const char *find_key_value(const char *json, const char *key, char quote) {
-    if (!json || !key) return NULL;
-    size_t keylen = strlen(key), needed;
-    if (!text_size(keylen, 2, &needed)) { errno = ENOMEM; return NULL; }
-    char local[256];
-    char *pattern = needed <= sizeof(local) ? local : malloc(needed);
-    if (!pattern) { errno = ENOMEM; return NULL; }
-    pattern[0] = '"';
-    memcpy(pattern + 1, key, keylen);
-    pattern[keylen + 1] = '"';
-    pattern[keylen + 2] = '\0';
-    const char *p = strstr(json, pattern);
-    if (pattern != local) free(pattern);
-    if (!p) return NULL;
-    p += needed - 1;
-    while (*p == ' ' || *p == ':' || *p == '\t') p++;
-    if (quote == '\0') {
-        /* No specific quote required: value is a bare token (e.g. a
-         * number). Skip an optional leading quote so callers that
-         * accept quoted numeric strings still work. */
-        if (*p == '"') p++;
-        return p;
-    }
-    if (*p != quote) return NULL;
-    return p + 1;
-}
-
-const char *fr_json_get_string(const char *json, const char *key) {
-    errno = 0;
-    const char *start = find_key_value(json, key, '"');
-    if (!start) return "";
-    const char *end = start;
-    while (*end && *end != '"') {
-        if (*end == '\\' && end[1]) end += 2;
-        else end++;
-    }
-    if (*end != '"') { errno = EINVAL; return ""; }
-    const char *decoded = json_decode_string(start-1,end+1);
-    return decoded ? decoded : "";
-}
-
-int64_t fr_json_get_int(const char *json, const char *key) {
-    const char *start = find_key_value(json, key, '\0');
-    if (!start) return 0;
-    return atoll(start);
-}
-
 static size_t json_escape_size(const char *s, size_t *raw_size) {
     size_t size = 0;
     size_t raw = 0;
@@ -341,6 +294,39 @@ static int json_find_child(const char *obj_start, const char *obj_end,
     return 0;
 }
 
+/* Top-level member lookup shared by the shallow getters: nested values and
+ * string contents are skipped, so only direct children of the root match. */
+static int json_top_value(const char *json, const char *key,
+                          const char **val_start, const char **val_end) {
+    if (!json || !key) return 0;
+    const char *end = json + strlen(json);
+    const char *start = json_skip_ws(json, end);
+    return json_find_child(start, end, key, strlen(key), val_start, val_end);
+}
+
+/* Accepts an integer, optionally inside quotes; anything else is EINVAL. */
+static int64_t json_parse_int(const char *p) {
+    if (*p == '"') p++;
+    if (*p != '-' && (*p < '0' || *p > '9')) { errno = EINVAL; return 0; }
+    errno = 0;
+    return strtoll(p, NULL, 10);
+}
+
+const char *fr_json_get_string(const char *json, const char *key) {
+    errno = 0;
+    const char *start, *end;
+    if (!json_top_value(json, key, &start, &end) || *start != '"') return "";
+    const char *decoded = json_decode_string(start, end);
+    return decoded ? decoded : "";
+}
+
+int64_t fr_json_get_int(const char *json, const char *key) {
+    errno = 0;
+    const char *start, *end;
+    if (!json_top_value(json, key, &start, &end)) return 0;
+    return json_parse_int(start);
+}
+
 static const char *json_copy_value(const char *start, const char *end) {
     size_t len = (size_t)(end - start);
     char *out = fr_arena_alloc(fr_arena_tls(), len + 1, 1);
@@ -391,10 +377,10 @@ const char *fr_json_get_path_string(const char *json, const char *path) {
 }
 
 int64_t fr_json_get_path_int(const char *json, const char *path) {
+    errno = 0;
     const char *raw = fr_json_get_path_raw(json, path);
-    const char *p = raw;
-    if (*p == '"') p++;
-    return atoll(p);
+    if (!*raw) return 0;
+    return json_parse_int(raw);
 }
 
 int64_t fr_json_array_len(const char *json_array) {

@@ -3,10 +3,20 @@
 
 #include <stdint.h>
 
+/* Runs command through the system shell and captures stdout; returns the exit
+ * status or -1. Deprecated: prints a one-time warning to stderr. Prefer
+ * fr_proc_run_cmd, which never invokes a shell. */
 int64_t fr_proc_run(const char *command);
+/* Runs an os_command handle without a shell and captures its stdout (up to
+ * 1 MiB) for fr_proc_output. The handle is borrowed; the caller still calls
+ * fr_os_command_free. Exit codes match fr_os_command_run (127 missing program,
+ * 126 other launch failure or invalid handle, 128 + signal on POSIX). */
+int64_t fr_proc_run_cmd(int64_t command_handle);
 int64_t fr_proc_run_forge(const char *forge, const char *file, const char *flag,
                           const char *forge_root, const char *lib_dir,
                           const char *include_paths);
+/* Output of the calling thread's last fr_proc_run, fr_proc_run_cmd or
+ * fr_proc_run_forge; valid until that thread's next such call. */
 const char *fr_proc_output(void);
 
 /* Single-thread/event-loop API; calls are not synchronized.

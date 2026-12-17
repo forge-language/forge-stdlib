@@ -27,6 +27,17 @@ OpenCL, io_uring and OpenSSL are optional. Disable them with `FORGE_ENABLE_GPU`,
 `FORGE_ENABLE_IO_URING` and `FORGE_ENABLE_TLS`. Missing dependencies use the existing
 runtime fallbacks. `lib/forge.link` records additional libraries for Forge's driver.
 
+`fr_proc_run_cmd` (Forge `proc_run_cmd`) runs an `os_command` handle without a
+shell and captures stdout, up to 1 MiB, for `fr_proc_output`. It borrows the
+handle, so the caller still frees it, and returns `fr_os_command_run`'s exit
+codes. `fr_proc_run` keeps its shell behavior and exit codes, but prints
+`forge: warning: proc_run uses the shell; use os_command` to stderr once per
+process. `fr_proc_output` returns the calling thread's last synchronous result.
+
+`fr_json_get_string` and `fr_json_get_int` match only top-level object keys;
+nested values and string contents are skipped. `fr_json_get_int` and
+`fr_json_get_path_int` set `errno` to `EINVAL` and return 0 for a non-integer.
+
 HTTP worker startup retains the original listening socket and its queued clients.
 The listener remains exclusive before multi-worker serving begins. On Linux and
 macOS, startup tries to enable port sharing and add worker listeners; if a bind

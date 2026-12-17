@@ -134,6 +134,25 @@ int main(void) {
     assert(strcmp(fr_json_get_path_string("{\"number\":42}","number"),"42")==0);
     assert(strcmp(fr_json_get_path_string("{}","missing"),"")==0);
     assert(fr_json_get_int("{\"n\":7}","n")==7);
+    /* Only top-level keys match; nested objects and string contents are skipped. */
+    assert(fr_json_get_int("{\"a\":{\"id\":1},\"id\":2}","id")==2);
+    assert(fr_json_get_int("{\"note\":\"\\\"id\\\": 9\",\"id\":3}","id")==3);
+    assert(strcmp(fr_json_get_string("{\"a\":{\"k\":\"in\"},\"k\":\"out\"}","k"),"out")==0);
+    assert(strcmp(fr_json_get_string("{\"s\":\"\\\"k\\\":\\\"x\\\"\",\"k\":\"y\"}","k"),"y")==0);
+    errno = ERANGE;
+    assert(strcmp(fr_json_get_string("{\"a\":{\"k\":\"in\"}}","k"),"")==0 && errno==0);
+    assert(fr_json_get_int("[{\"id\":5}]","id")==0);
+    errno = 0;
+    assert(fr_json_get_int("{\"id\":\"abc\"}","id")==0 && errno==EINVAL);
+    errno = 0;
+    assert(fr_json_get_int("{\"id\":true}","id")==0 && errno==EINVAL);
+    errno = 0;
+    assert(fr_json_get_int("{\"id\":{\"n\":1}}","id")==0 && errno==EINVAL);
+    errno = 0;
+    assert(fr_json_get_path_int("{\"p\":{\"id\":\"x\"}}","p.id")==0 && errno==EINVAL);
+    errno = ERANGE;
+    assert(fr_json_get_int("{\"id\":-12}","id")==-12 && errno==0);
+    assert(fr_json_get_int("{\"id\":\"42\"}","id")==42);
     assert(fr_json_get_path_int("{\"n\":7}","n")==7);
     const char *array="[\"\\uD55C\",\"\\uD83D\\uDE00\"]";
     assert(fr_json_array_len(array)==2);

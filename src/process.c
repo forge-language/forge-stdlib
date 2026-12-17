@@ -3,7 +3,9 @@
 #endif
 
 #include "forge/process.h"
+#include "os_internal.h"
 #include <errno.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,7 +23,39 @@
 #endif
 
 #define FR_PROC_BUF_SIZE (1024 * 1024)
-static char g_proc_output[FR_PROC_BUF_SIZE];
+/* Each thread owns its last synchronous output, allocated on first use. */
+static _Thread_local char *g_proc_output;
+static char g_proc_empty[1];
+
+#if defined(_WIN32)
+/* ponytail: Windows threads keep their buffer until process exit; add an
+ * FlsAlloc destructor if short-lived threads call proc_* there. */
+static int fr_proc_track_buffer(char *buffer) { (void)buffer; return 1; }
+#else
+#include <pthread.h>
+static pthread_key_t g_proc_output_key;
+static pthread_once_t g_proc_output_once = PTHREAD_ONCE_INIT;
+static int g_proc_output_key_ready;
+static void fr_proc_output_key_init(void) {
+    g_proc_output_key_ready = pthread_key_create(&g_proc_output_key, free) == 0;
+}
+/* The key's destructor frees the buffer when the thread exits. */
+static int fr_proc_track_buffer(char *buffer) {
+    pthread_once(&g_proc_output_once, fr_proc_output_key_init);
+    return g_proc_output_key_ready && pthread_setspecific(g_proc_output_key, buffer) == 0;
+}
+#endif
+
+static char *fr_proc_buffer(void) {
+    if (!g_proc_output) {
+        char *buffer = malloc(FR_PROC_BUF_SIZE);
+        if (!buffer) return NULL;
+        if (!fr_proc_track_buffer(buffer)) { free(buffer); return NULL; }
+        g_proc_output = buffer;
+    }
+    g_proc_output[0] = '\0';
+    return g_proc_output;
+}
 
 static void fr_proc_append_output(const char *buf, size_t *total, size_t n) {
     size_t available = FR_PROC_BUF_SIZE - 1 - *total;
@@ -42,9 +76,13 @@ static int fr_proc_finish_status(int status) {
 #endif
 }
 
+static atomic_flag g_proc_run_warned = ATOMIC_FLAG_INIT;
+
 int64_t fr_proc_run(const char *command) {
-    g_proc_output[0] = '\0';
-    if (!command) return -1;
+    if (!atomic_flag_test_and_set(&g_proc_run_warned))
+        fputs("forge: warning: proc_run uses the shell; use os_command\n", stderr);
+    char *out = fr_proc_buffer();
+    if (!out || !command) return -1;
 
     FILE *p = FR_POPEN(command, "r");
     if (!p) return -1;
@@ -52,12 +90,18 @@ int64_t fr_proc_run(const char *command) {
     size_t total = 0;
     size_t n;
     while (total < FR_PROC_BUF_SIZE - 1 &&
-           (n = fread(g_proc_output + total, 1, FR_PROC_BUF_SIZE - 1 - total, p)) > 0) {
+           (n = fread(out + total, 1, FR_PROC_BUF_SIZE - 1 - total, p)) > 0) {
         total += n;
     }
-    g_proc_output[total] = '\0';
+    out[total] = '\0';
 
     return (int64_t)fr_proc_finish_status(FR_PCLOSE(p));
+}
+
+int64_t fr_proc_run_cmd(int64_t command_handle) {
+    char *out = fr_proc_buffer();
+    if (!out) return 126;
+    return fr_os_command_capture(command_handle, out, FR_PROC_BUF_SIZE);
 }
 
 /* All include arguments point into one writable copy of the path list. */
@@ -120,8 +164,7 @@ static char **forge_argv(const char *forge, const char *file, const char *flag,
 int64_t fr_proc_run_forge(const char *forge, const char *file, const char *flag,
                           const char *forge_root, const char *lib_dir,
                           const char *include_paths) {
-    g_proc_output[0] = '\0';
-    if (!forge || !file || !flag) return -1;
+    if (!fr_proc_buffer() || !forge || !file || !flag) return -1;
 
     char *path_text;
     char **argv = forge_argv(forge, file, flag, forge_root, lib_dir, include_paths, &path_text);
@@ -190,7 +233,7 @@ int64_t fr_proc_run_forge(const char *forge, const char *file, const char *flag,
 }
 
 const char *fr_proc_output(void) {
-    return g_proc_output;
+    return g_proc_output ? g_proc_output : g_proc_empty;
 }
 
 /* Opaque generation handles prevent a late cancel from targeting a reused slot.
