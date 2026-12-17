@@ -19,11 +19,14 @@ int64_t fr_threading_worker_id(void);
 int64_t fr_threading_mutex_create(void);
 void fr_threading_mutex_lock(int64_t handle);
 void fr_threading_mutex_unlock(int64_t handle);
+/* Stop new acquisitions before destroy. Existing holders must still unlock.
+ * The registry may reuse the handle after the last reference is released. */
 void fr_threading_mutex_destroy(int64_t handle);
 
 typedef int64_t (*fr_threading_fn1_t)(int64_t);
 typedef int64_t (*fr_threading_fn2_t)(int64_t, int64_t);
 
+/* A negative result means the callback was not started or queued. */
 int64_t fr_threading_spawn(fr_threading_fn1_t fn, int64_t arg);
 void fr_threading_spawn_indexed(fr_threading_fn2_t fn, int64_t count);
 int64_t fr_threading_join(int64_t handle);

@@ -1,4 +1,5 @@
 #include "forge/tcp.h"
+#include "text_buffer.h"
 #include "forge/platform.h"
 #include <stdlib.h>
 #include <string.h>
@@ -110,12 +111,7 @@ char *fr_tcp_recv(int64_t sock) {
     char *buf = (char *)malloc(cap);
     if (!buf) return NULL;
     for (;;) {
-        if (len + 1 >= cap) {
-            cap *= 2;
-            char *nbuf = (char *)realloc(buf, cap);
-            if (!nbuf) { free(buf); return NULL; }
-            buf = nbuf;
-        }
+        if (!text_reserve(&buf, &cap, len, 1)) { free(buf); return NULL; }
         ssize_t n = fr_sock_recv(sock, buf + len, cap - len - 1);
         if (n < 0) { free(buf); return NULL; }
         if (n == 0) break;

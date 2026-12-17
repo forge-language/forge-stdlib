@@ -60,6 +60,61 @@ int64_t fr_proc_run(const char *command) {
     return (int64_t)fr_proc_finish_status(FR_PCLOSE(p));
 }
 
+/* All include arguments point into one writable copy of the path list. */
+static char **forge_argv(const char *forge, const char *file, const char *flag,
+                        const char *root, const char *lib, const char *include_paths,
+                        char **path_text) {
+    const char *paths = include_paths ? include_paths : "";
+    size_t bytes = strlen(paths) + 1;
+    char *text = malloc(bytes);
+    if (!text) return NULL;
+    memcpy(text, paths, bytes);
+
+    size_t count = 0;
+    for (char *p = text; *p;) {
+        if (*p == '\n') {
+            *p++ = '\0';
+        } else {
+            ++count;
+            p += strcspn(p, "\n");
+        }
+    }
+    /* Program, source, flag, two option/value pairs, and the terminator. */
+    const size_t fixed_slots = 8;
+    if (count > (SIZE_MAX / sizeof(char *) - fixed_slots) / 2) {
+        free(text);
+        return NULL;
+    }
+    char **argv = calloc(fixed_slots + count * 2, sizeof(*argv));
+    if (!argv) {
+        free(text);
+        return NULL;
+    }
+    size_t n = 0;
+    argv[n++] = (char *)forge;
+    argv[n++] = (char *)file;
+    argv[n++] = (char *)flag;
+    if (root && *root) {
+        argv[n++] = "--forge-root";
+        argv[n++] = (char *)root;
+    }
+    if (lib && *lib) {
+        argv[n++] = "--lib-dir";
+        argv[n++] = (char *)lib;
+    }
+    for (char *p = text; p < text + bytes;) {
+        if (*p) {
+            argv[n++] = "-I";
+            argv[n++] = p;
+            p += strlen(p);
+        }
+        ++p;
+    }
+    *path_text = text;
+    argv[n] = NULL;
+    return argv;
+}
+
 /* Run the compiler with an argument vector instead of passing user-controlled
  * paths through a shell. include_paths is a newline-delimited list of paths. */
 int64_t fr_proc_run_forge(const char *forge, const char *file, const char *flag,
@@ -68,51 +123,9 @@ int64_t fr_proc_run_forge(const char *forge, const char *file, const char *flag,
     g_proc_output[0] = '\0';
     if (!forge || !file || !flag) return -1;
 
-    const char *paths = include_paths ? include_paths : "";
-    size_t path_count = 0;
-    for (const char *p = paths; *p; p++) {
-        if (p == paths || p[-1] == '\n') path_count++;
-    }
-
-    size_t argc = 4 + (forge_root && *forge_root ? 2 : 0) +
-                  (lib_dir && *lib_dir ? 2 : 0) + path_count * 2;
-    char **argv = (char **)calloc(argc + 1, sizeof(char *));
+    char *path_text;
+    char **argv = forge_argv(forge, file, flag, forge_root, lib_dir, include_paths, &path_text);
     if (!argv) return -1;
-
-    size_t i = 0;
-    argv[i++] = (char *)forge;
-    argv[i++] = (char *)file;
-    argv[i++] = (char *)flag;
-    if (forge_root && *forge_root) {
-        argv[i++] = "--forge-root";
-        argv[i++] = (char *)forge_root;
-    }
-    if (lib_dir && *lib_dir) {
-        argv[i++] = "--lib-dir";
-        argv[i++] = (char *)lib_dir;
-    }
-    size_t first_path_arg = i;
-    const char *start = paths;
-    for (const char *p = paths;; p++) {
-        if (*p != '\n' && *p != '\0') continue;
-        if (p > start) {
-            size_t len = (size_t)(p - start);
-            char *path = (char *)malloc(len + 1);
-            if (!path) {
-                for (size_t j = first_path_arg + 1; j < i; j += 2)
-                    free(argv[j]);
-                free(argv);
-                return -1;
-            }
-            memcpy(path, start, len);
-            path[len] = '\0';
-            argv[i++] = "-I";
-            argv[i++] = path;
-        }
-        if (*p == '\0') break;
-        start = p + 1;
-    }
-    argv[i] = NULL;
 
     int status = -1;
 #if defined(_WIN32)
@@ -171,9 +184,8 @@ int64_t fr_proc_run_forge(const char *forge, const char *file, const char *flag,
     }
 #endif
 
-    for (size_t j = first_path_arg + 1; j < i; j += 2)
-        free(argv[j]);
     free(argv);
+    free(path_text);
     return (int64_t)status;
 }
 
@@ -237,27 +249,18 @@ int64_t fr_proc_start_forge(const char *forge, const char *file, const char *fla
         if (!async_jobs[i].handle) { job = &async_jobs[i]; break; }
     if (!job) return -2;
     if (!forge || !*forge || !file || !flag) return -3;
-    char *includes = strdup(paths ? paths : "");
-    if (!includes) return -3;
-    size_t capacity = 10 + strlen(includes) * 2;
-    char **argv = calloc(capacity, sizeof(*argv));
-    if (!argv) { free(includes); return -3; }
-    size_t n = 0;
-    argv[n++] = (char *)forge; argv[n++] = (char *)file; argv[n++] = (char *)flag;
-    if (root && *root) { argv[n++] = "--forge-root"; argv[n++] = (char *)root; }
-    if (lib && *lib) { argv[n++] = "--lib-dir"; argv[n++] = (char *)lib; }
-    char *save = NULL;
-    for (char *p = strtok_r(includes, "\n", &save); p; p = strtok_r(NULL, "\n", &save)) {
-        argv[n++] = "-I"; argv[n++] = p;
-    }
+    char *path_text;
+    char **argv = forge_argv(forge, file, flag, root, lib, paths, &path_text);
+    if (!argv) return -3;
     int pipes[2][2] = {{-1, -1}, {-1, -1}};
     memset(job, 0, sizeof(*job));
     job->fd[0] = job->fd[1] = -1;
     job->status = -1;
     int ok = 1;
     for (int i = 0; i < 2; i++) {
-        job->output[i] = calloc(FR_ASYNC_OUTPUT + 1, 1);
+        job->output[i] = malloc(FR_ASYNC_OUTPUT + 1);
         if (!job->output[i] || pipe(pipes[i]) != 0) { ok = 0; break; }
+        job->output[i][0] = '\0';
         for (int end = 0; end < 2; end++) {
             if (pipes[i][end] < 3) {
                 int replacement = fcntl(pipes[i][end], F_DUPFD, 3);
@@ -288,7 +291,8 @@ int64_t fr_proc_start_forge(const char *forge, const char *file, const char *fla
     } else ok = 0;
     if (actions_ready) posix_spawn_file_actions_destroy(&actions);
     if (attributes_ready) posix_spawnattr_destroy(&attributes);
-    free(argv); free(includes);
+    free(argv);
+    free(path_text);
     for (int i = 0; i < 2; i++) {
         if (pipes[i][1] >= 0) close(pipes[i][1]);
         if (ok) job->fd[i] = pipes[i][0];
@@ -317,7 +321,8 @@ int64_t fr_proc_poll(int64_t handle) {
         size_t budget = 65536;
         while (job->fd[stream] >= 0 && budget) {
             char buffer[4096];
-            ssize_t count = read(job->fd[stream], buffer, sizeof(buffer));
+            size_t amount = budget < sizeof(buffer) ? budget : sizeof(buffer);
+            ssize_t count = read(job->fd[stream], buffer, amount);
             if (count > 0) {
                 budget -= (size_t)count;
                 if (job->size[stream] + (size_t)count > FR_ASYNC_OUTPUT) {

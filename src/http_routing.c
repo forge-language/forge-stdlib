@@ -113,19 +113,8 @@ static int parse_request_path(int client, char *path, size_t path_cap) {
         }
     }
     if (!complete) return -1;
-    const char *line_end = strstr(buf, "\r\n");
-    if (!line_end) return -1;
-    char line[256];
-    size_t ll = (size_t)(line_end - buf);
-    if (ll >= sizeof(line)) ll = sizeof(line) - 1;
-    memcpy(line, buf, ll);
-    line[ll] = '\0';
     char method[16];
-    char parsed_path[512];
-    if (sscanf(line, "%15s %511s", method, parsed_path) < 2) return -1;
-    if (strlen(parsed_path) >= path_cap) return -1;
-    memcpy(path, parsed_path, strlen(parsed_path) + 1);
-    return 0;
+    return fr_http_parse_request_line(buf, len, method, sizeof(method), path, path_cap) ? 0 : -1;
 }
 
 static void serve_routing_client(int client) {

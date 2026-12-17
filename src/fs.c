@@ -1,6 +1,7 @@
 #include "forge/fs.h"
 #include "forge/arena.h"
 #include "forge/platform.h"
+#include "text_buffer.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,40 +30,44 @@ static int fs_stat(const char *path, fr_fs_stat_t *st) {
 #endif
 }
 
-char *fr_fs_read(const char *path) {
+static char *read_bytes(const char *path, size_t *length) {
     if (!path) return NULL;
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
     long sz = ftell(f);
-    if (sz < 0) { fclose(f); return NULL; }
-    rewind(f);
+    if (sz < 0 || (uintmax_t)sz >= SIZE_MAX || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return NULL;
+    }
     char *buf = (char *)malloc((size_t)sz + 1);
     if (!buf) { fclose(f); return NULL; }
     size_t n = fread(buf, 1, (size_t)sz, f);
-    int failed = ferror(f);
+    int failed = n != (size_t)sz || fgetc(f) != EOF || ferror(f);
     buf[n] = '\0';
     if (fclose(f) != 0 || failed) { free(buf); return NULL; }
+    if (length) *length = n;
     return buf;
 }
 
-static int write_file(const char *path, const char *content, const char *mode) {
+char *fr_fs_read(const char *path) {
+    return read_bytes(path, NULL);
+}
+
+static int write_file(const char *path, const char *content, size_t length, const char *mode) {
     if (!path) return 0;
     FILE *f = fopen(path, mode);
     if (!f) return 0;
-    if (content) {
-        size_t n = strlen(content);
-        if (fwrite(content, 1, n, f) != n) { fclose(f); return 0; }
-    }
-    return fclose(f) == 0;
+    int written = !length || fwrite(content, 1, length, f) == length;
+    return fclose(f) == 0 && written;
 }
 
 int fr_fs_write(const char *path, const char *content) {
-    return write_file(path, content, "wb");
+    return write_file(path, content, content ? strlen(content) : 0, "wb");
 }
 
 int fr_fs_append(const char *path, const char *content) {
-    return write_file(path, content, "ab");
+    return write_file(path, content, content ? strlen(content) : 0, "ab");
 }
 
 int fr_fs_exists(const char *path) {
@@ -117,22 +122,20 @@ int fr_fs_rename(const char *old_path, const char *new_path) {
 }
 
 int fr_fs_copy(const char *src, const char *dst) {
-    char *data = fr_fs_read(src);
+    size_t length;
+    char *data = read_bytes(src, &length);
     if (!data) return 0;
-    int ok = fr_fs_write(dst, data);
+    int ok = write_file(dst, data, length, "wb");
     free(data);
     return ok;
 }
 
 static char *fs_list_grow(char *buf, size_t *cap, size_t *len, const char *name) {
     size_t nlen = strlen(name);
-    if (*len + nlen + 2 > *cap) {
-        size_t ncap = *cap * 2;
-        while (*len + nlen + 2 > ncap) ncap *= 2;
-        char *n = (char *)realloc(buf, ncap);
-        if (!n) { free(buf); return NULL; }
-        buf = n;
-        *cap = ncap;
+    /* The existing terminator has room for the optional newline. */
+    if (!text_reserve(&buf, cap, *len + (*len != 0), nlen)) {
+        free(buf);
+        return NULL;
     }
     if (*len > 0) {
         buf[*len] = '\n';
@@ -147,11 +150,23 @@ static char *fs_list_grow(char *buf, size_t *cap, size_t *len, const char *name)
 char *fr_fs_list_dir(const char *path) {
     if (!path) return NULL;
 #if defined(_WIN32)
-    char pattern[1024];
-    snprintf(pattern, sizeof(pattern), "%s\\*", path);
+    char local_pattern[1024];
+    char *pattern = local_pattern;
+    static const char suffix[] = "\\*";
+    size_t plen = strlen(path);
+    if (plen > SIZE_MAX - sizeof(suffix)) return NULL;
+    size_t pattern_size = plen + sizeof(suffix);
+    if (pattern_size > sizeof(local_pattern)) {
+        pattern = (char *)malloc(pattern_size);
+        if (!pattern) return NULL;
+    }
+    memcpy(pattern, path, plen);
+    memcpy(pattern + plen, suffix, sizeof(suffix));
     WIN32_FIND_DATAA fd;
     HANDLE h = FindFirstFileA(pattern, &fd);
-    if (h == INVALID_HANDLE_VALUE) return NULL;
+    DWORD error = h == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+    if (pattern != local_pattern) free(pattern);
+    if (h == INVALID_HANDLE_VALUE) { SetLastError(error); return NULL; }
     size_t cap = 256, len = 0;
     char *out = (char *)malloc(cap);
     if (!out) { FindClose(h); return NULL; }

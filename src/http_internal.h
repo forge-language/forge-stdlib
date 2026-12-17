@@ -25,7 +25,20 @@ typedef struct fr_http_server_state {
     void *tls_ctx;
 } fr_http_server_state_t;
 
+typedef struct {
+    char host[16]; /* fr_tcp_connect accepts an IPv4 address. */
+    int port;
+    char *header;
+    size_t header_len;
+    size_t body_len;
+} fr_http_client_request_t;
+
+int fr_http_client_prepare(const char *url, const char *body, fr_http_client_request_t *request);
+
 fr_http_server_state_t *fr_http_state(int64_t server);
+
+size_t fr_http_parse_request_line(const char *buf, size_t len, char *method, size_t method_cap,
+                                  char *path, size_t path_cap);
 
 int fr_http_discard_headers(int client);
 int fr_http_send_prepared(int client, fr_http_server_state_t *srv);

@@ -4,11 +4,14 @@
 
 #include "forge/http.h"
 #include "http_internal.h"
+#include "text_buffer.h"
 #include "forge/tcp.h"
 #include "forge/platform.h"
 #include "forge/thread.h"
 #include "forge_runtime.h"
 #include "forge/arena.h"
+#include <ctype.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,7 +19,9 @@
 #if defined(FORGE_OS_WINDOWS)
 #include <io.h>
 #else
+#include <arpa/inet.h>
 #include <errno.h>
+#include <strings.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -69,13 +74,15 @@ fr_http_server_state_t *fr_http_state(int64_t server) {
  * only the tail of the most recently read chunk, this correctly detects the
  * terminator even when a single recv() returned the end of the headers AND
  * some/all of the body in the same call (the common case for real clients). */
-static const char *find_header_terminator(const char *buf, size_t len) {
+static const char *find_header_terminator(const char *buf, size_t len, size_t previous_len) {
     if (len < 4) return NULL;
-    for (size_t i = 0; i + 4 <= len; i++) {
-        if (buf[i] == '\r' && buf[i + 1] == '\n' &&
-            buf[i + 2] == '\r' && buf[i + 3] == '\n') {
-            return buf + i;
-        }
+    const char *p = buf + (previous_len > 3 ? previous_len - 3 : 0);
+    const char *limit = buf + (len - 3);
+    while (p < limit) {
+        p = memchr(p, '\r', (size_t)(limit - p));
+        if (!p) return NULL;
+        if (memcmp(p, "\r\n\r\n", 4) == 0) return p;
+        ++p;
     }
     return NULL;
 }
@@ -94,7 +101,7 @@ static int recv_until_headers(int fd, char *buf, size_t cap,
         if (n == 0) break;
         len += (size_t)n;
         buf[len] = '\0';
-        const char *term = find_header_terminator(buf, len);
+        const char *term = find_header_terminator(buf, len, len - (size_t)n);
         if (term) {
             *out_total_len = len;
             *out_header_len = (size_t)(term - buf) + 4;
@@ -104,19 +111,19 @@ static int recv_until_headers(int fd, char *buf, size_t cap,
     return -1;
 }
 
-static int tcp_send_all(int fd, const void *data, size_t len) {
-    const char *p = (const char *)data;
-    size_t sent = 0;
-    while (sent < len) {
-        ssize_t n = fr_sock_send(fd, p + sent, len - sent);
-        if (n < 0) {
-#if !defined(FORGE_OS_WINDOWS)
-            if (errno == EINTR) continue;
+static int tcp_send_all(fr_socket_t fd, const void *data, size_t len) {
+    const char *p = data;
+    while (len) {
+#if defined(FORGE_OS_WINDOWS)
+        int n = send(fd, p, len > INT_MAX ? INT_MAX : (int)len, 0);
+        if (n < 0 && WSAGetLastError() == WSAEINTR) continue;
+#else
+        ssize_t n = send(fd, p, len, MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR) continue;
 #endif
-            return -1;
-        }
-        if (n == 0) return -1;
-        sent += (size_t)n;
+        if (n <= 0) return -1;
+        p += n;
+        len -= (size_t)n;
     }
     return 0;
 }
@@ -140,10 +147,7 @@ int fr_http_discard_headers(int client) {
         if (n == 0) return -1;
         len += (size_t)n;
         buf[len] = '\0';
-        /* Scan the entire accumulated buffer (not just the tail of the
-         * latest chunk) so a terminator split across two recv() calls is
-         * not missed -- same fix pattern as recv_until_headers. */
-        if (find_header_terminator(buf, len)) {
+        if (find_header_terminator(buf, len, len - (size_t)n)) {
             return 0;
         }
     }
@@ -177,71 +181,95 @@ int fr_http_send_prepared(int client, fr_http_server_state_t *srv) {
     return tcp_send_all(client, srv->cached_resp, srv->cached_len);
 }
 
-static void parse_url(const char *url, char *host, size_t hcap, int64_t *port, char *path, size_t pcap) {
-    const char *p = url;
-    if (strncmp(p, "http://", 7) == 0) p += 7;
-    const char *slash = strchr(p, '/');
-    const char *colon = strchr(p, ':');
-    if (colon && (!slash || colon < slash)) {
-        size_t hlen = (size_t)(colon - p);
-        if (hlen >= hcap) hlen = hcap - 1;
-        memcpy(host, p, hlen);
-        host[hlen] = '\0';
-        *port = atoll(colon + 1);
-        if (slash) snprintf(path, pcap, "%s", slash);
-        else snprintf(path, pcap, "/");
-    } else {
-        size_t hlen = slash ? (size_t)(slash - p) : strlen(p);
-        if (hlen >= hcap) hlen = hcap - 1;
-        memcpy(host, p, hlen);
-        host[hlen] = '\0';
-        *port = 80;
-        if (slash) snprintf(path, pcap, "%s", slash);
-        else snprintf(path, pcap, "/");
+static int valid_request_target(const char *p, const char *end) {
+    for (; p < end; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '%') {
+            if (end - p < 3 || !isxdigit((unsigned char)p[1]) || !isxdigit((unsigned char)p[2]))
+                return 0;
+            p += 2;
+        } else if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                     (c >= '0' && c <= '9') || strchr("-._~!$&'()*+,;=:@/?", c))) {
+            return 0;
+        }
     }
+    return 1;
 }
 
-static char *http_exchange(const char *method, const char *url, const char *body) {
-    char host[256], path[512];
-    int64_t port = 80;
-    parse_url(url, host, sizeof(host), &port, path, sizeof(path));
+int fr_http_client_prepare(const char *url, const char *body, fr_http_client_request_t *r) {
+    if (!url || !r) return 0;
+#ifdef FORGE_OS_WINDOWS
+    if (_strnicmp(url, "http://", 7) == 0) url += 7;
+#else
+    if (strncasecmp(url, "http://", 7) == 0) url += 7;
+#endif
+    const char *target = url + strcspn(url, "/?#");
+    const char *end = target + strcspn(target, "#");
+    size_t authority_len = (size_t)(target - url), target_len = (size_t)(end - target);
+    if (authority_len > INT_MAX || target_len > INT_MAX || !valid_request_target(target, end)) return 0;
+    const char *colon = memchr(url, ':', authority_len);
+    size_t host_len = (size_t)((colon ? colon : target) - url);
+    if (host_len == 0 || host_len >= sizeof(r->host)) return 0;
+    memcpy(r->host, url, host_len);
+    r->host[host_len] = '\0';
+    struct in_addr addr;
+    if (inet_pton(AF_INET, r->host, &addr) != 1) return 0;
 
-    int64_t sock = fr_tcp_connect(host, port);
-    if (sock < 0) return NULL;
-
-    char header[1024];
-    if (body && body[0]) {
-        snprintf(header, sizeof(header),
-                 "%s %s HTTP/1.1\r\nHost: %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
-                 method, path, host, strlen(body));
-    } else {
-        snprintf(header, sizeof(header),
-                 "%s %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n",
-                 method, path, host);
+    r->port = 80;
+    if (colon) {
+        int port = 0;
+        for (const char *p = colon + 1; p < target; ++p) {
+            if (*p < '0' || *p > '9') return 0;
+            port = port * 10 + (*p - '0');
+            if (port > 65535) return 0;
+        }
+        if (!port) return 0;
+        r->port = port;
     }
-    fr_tcp_send(sock, header);
-    if (body && body[0]) fr_tcp_send(sock, body);
+    r->body_len = body ? strlen(body) : 0;
+    char length_field[32 + sizeof(size_t) * 3] = "";
+    if (body) {
+        int n = snprintf(length_field, sizeof(length_field), "Content-Length: %zu\r\n", r->body_len);
+        if (n < 0 || (size_t)n >= sizeof(length_field)) return 0;
+    }
+    size_t capacity;
+    if (!text_size((size_t)(end - url), sizeof(length_field) +
+                   sizeof("POST / HTTP/1.1\r\nHost: \r\nConnection: close\r\n\r\n"), &capacity)) return 0;
+    char *header = malloc(capacity);
+    if (!header) return 0;
+    int n = snprintf(header, capacity, "%s %s%.*s HTTP/1.1\r\nHost: %.*s\r\n%sConnection: close\r\n\r\n",
+                     body ? "POST" : "GET", *target == '/' ? "" : "/", (int)target_len, target,
+                     (int)authority_len, url, length_field);
+    if (n < 0 || (size_t)n >= capacity) { free(header); return 0; }
+    r->header = header;
+    r->header_len = (size_t)n;
+    return 1;
+}
 
-    char *resp = fr_tcp_recv(sock);
+static char *http_exchange(const char *url, const char *body) {
+    fr_http_client_request_t r;
+    if (!fr_http_client_prepare(url, body, &r)) return NULL;
+    int64_t sock = fr_tcp_connect(r.host, r.port);
+    if (sock < 0) { free(r.header); return NULL; }
+
+    int sent = tcp_send_all((fr_socket_t)sock, r.header, r.header_len);
+    free(r.header);
+    if (sent == 0 && r.body_len) sent = tcp_send_all((fr_socket_t)sock, body, r.body_len);
+    char *resp = sent == 0 ? fr_tcp_recv(sock) : NULL;
     fr_tcp_close(sock);
-    if (!resp) return NULL;
-
-    char *body_start = strstr(resp, "\r\n\r\n");
-    if (!body_start) return resp;
-    body_start += 4;
-    char *out = (char *)malloc(strlen(body_start) + 1);
-    if (!out) { free(resp); return NULL; }
-    strcpy(out, body_start);
-    free(resp);
-    return out;
+    if (resp) {
+        char *start = strstr(resp, "\r\n\r\n");
+        if (start) memmove(resp, start + 4, strlen(start + 4) + 1);
+    }
+    return resp;
 }
 
 char *fr_http_get(const char *url) {
-    return http_exchange("GET", url, NULL);
+    return http_exchange(url, NULL);
 }
 
 char *fr_http_post(const char *url, const char *body) {
-    return http_exchange("POST", url, body ? body : "");
+    return http_exchange(url, body ? body : "");
 }
 
 int64_t fr_http_listen(int64_t port) {
@@ -285,86 +313,114 @@ static int header_ci_equal(const char *a, const char *b, size_t n) {
     return 1;
 }
 
-/* Case-insensitive search for a "Name:" header within headers[0..header_len),
- * returning a pointer to the value (leading spaces skipped) or NULL. */
-static const char *find_header_value(const char *headers, size_t header_len, const char *name) {
-    size_t name_len = strlen(name);
-    if (header_len < name_len) return NULL;
-    for (size_t i = 0; i + name_len <= header_len; i++) {
-        if ((i == 0 || headers[i - 1] == '\n') &&
-            header_ci_equal(headers + i, name, name_len)) {
-            const char *v = headers + i + name_len;
-            while (*v == ' ' || *v == '\t') v++;
-            return v;
+static int is_tchar(unsigned char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c != '\0' && strchr("!#$%&'*+-.^_`|~", c) != NULL);
+}
+
+size_t fr_http_parse_request_line(const char *buf, size_t len, char *method, size_t method_cap,
+                                  char *path, size_t path_cap) {
+    size_t i = 0;
+    while (i < len && is_tchar((unsigned char)buf[i])) i++;
+    size_t method_len = i;
+    if (method_len == 0 || method_len >= method_cap || i >= len || buf[i] != ' ') return 0;
+
+    size_t target = ++i;
+    while (i < len && (unsigned char)buf[i] > 0x20 && (unsigned char)buf[i] != 0x7F) i++;
+    size_t target_len = i - target;
+    if (target_len == 0 || target_len >= path_cap) return 0;
+
+    const size_t version_len = sizeof(" HTTP/1.0\r\n") - 1;
+    const char *v = buf + i;
+    if (len - i < version_len || memcmp(v, " HTTP/1.", 8) != 0 || v[8] < '0' || v[8] > '9' ||
+        v[9] != '\r' || v[10] != '\n')
+        return 0;
+
+    memcpy(method, buf, method_len);
+    method[method_len] = '\0';
+    memcpy(path, buf + target, target_len);
+    path[target_len] = '\0';
+    return i + version_len;
+}
+
+static int parse_header_fields(const char *p, const char *end, size_t *out_len) {
+    int have_len = 0;
+    size_t length = 0;
+    while (p < end) {
+        const char *eol = memchr(p, '\r', (size_t)(end - p));
+        if (!eol || end - eol < 2 || eol[1] != '\n') return -1;
+
+        const char *q = p;
+        while (q < eol && is_tchar((unsigned char)*q)) q++;
+        if (q == p || q == eol || *q != ':') return -1;
+        size_t name_len = (size_t)(q - p);
+
+        const char *v = q + 1;
+        if (name_len == 17 && header_ci_equal(p, "transfer-encoding", 17)) return -1;
+        if (name_len == 14 && header_ci_equal(p, "content-length", 14)) {
+            const char *ve = eol;
+            while (v < ve && (*v == ' ' || *v == '\t')) v++;
+            while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
+            size_t n = 0;
+            if (v == ve) return -1;
+            for (; v < ve; v++) {
+                if (*v < '0' || *v > '9') return -1;
+                n = n * 10 + (size_t)(*v - '0');
+                if (n > FR_HTTP_MAX_BODY) return -1;
+            }
+            if (have_len && n != length) return -1;
+            have_len = 1;
+            length = n;
+        } else {
+            int invalid = 0;
+            for (const char *c = v; c < eol; c++) {
+                unsigned char ch = (unsigned char)*c;
+                invalid |= (ch < 0x20 && ch != '\t') || ch == 0x7F;
+            }
+            if (invalid) return -1;
         }
+        p = eol + 2;
     }
-    return NULL;
+    *out_len = length;
+    return 0;
 }
 
 /* raw[0..total_len) holds everything read so far; raw[0..header_len) is the
  * headers (including the trailing "\r\n\r\n"); raw[header_len..total_len) is
  * whatever body bytes already arrived in the same recv()s as the headers. If
  * Content-Length says there is more body than that, the remainder is read
- * from fd (which already has the idle-read timeout set on it). */
-static void parse_http_request(int fd, const char *raw, size_t total_len,
-                               size_t header_len, fr_http_req_t *req) {
-    req->method[0] = req->path[0] = '\0';
-    req->body = NULL;
-
-    const char *line_end = strstr(raw, "\r\n");
-    if (!line_end) return;
-    char line[1024];
-    size_t ll = (size_t)(line_end - raw);
-    if (ll >= sizeof(line)) ll = sizeof(line) - 1;
-    memcpy(line, raw, ll);
-    line[ll] = '\0';
-
-    sscanf(line, "%15s %511s", req->method, req->path);
-
-    long content_length = 0;
-    const char *cl = find_header_value(raw, header_len, "Content-Length:");
-    if (cl) content_length = atol(cl);
-    if (content_length < 0) content_length = 0;
-
-    size_t body_have = total_len - header_len;
-    const char *body_start = raw + header_len;
-
-    if (content_length == 0) {
-        if (body_have > 0) {
-            /* Lazily-created, per-request arena (see fr_http_req_t::arena):
-             * scoped to exactly this request, so it can never be reset out
-             * from under a different still-live request sharing the same
-             * OS thread. */
-            req->arena = fr_arena_create(0);
-            if (req->arena) {
-                char *out = (char *)fr_arena_alloc(req->arena, body_have + 1, 1);
-                if (out) {
-                    memcpy(out, body_start, body_have);
-                    out[body_have] = '\0';
-                    req->body = out;
-                }
-            }
-        }
-        return;
-    }
+ * from fd (which already has the idle-read timeout set on it). Returns -1,
+ * with no arena left allocated, unless the whole request was received. */
+static int parse_http_request(int fd, const char *raw, size_t total_len,
+                              size_t header_len, fr_http_req_t *req) {
+    size_t want = 0;
+    size_t line_len = fr_http_parse_request_line(raw, header_len, req->method, sizeof(req->method),
+                                                 req->path, sizeof(req->path));
+    if (line_len == 0 ||
+        parse_header_fields(raw + line_len, raw + header_len - 2, &want) < 0)
+        return -1;
+    if (want == 0) return 0;
 
     req->arena = fr_arena_create(0);
-    if (!req->arena) return;
-    size_t want = (size_t)content_length;
-    if (want > FR_HTTP_MAX_BODY) want = FR_HTTP_MAX_BODY;
-    char *body_buf = (char *)fr_arena_alloc(req->arena, want + 1, 1);
-    if (!body_buf) return;
+    char *body = req->arena ? (char *)fr_arena_alloc(req->arena, want + 1, 1) : NULL;
+    if (!body) goto fail;
 
-    size_t have = body_have < want ? body_have : want;
-    memcpy(body_buf, body_start, have);
-    size_t got = have;
+    size_t got = total_len - header_len;
+    if (got > want) got = want;
+    memcpy(body, raw + header_len, got);
     while (got < want) {
-        ssize_t n = fr_sock_recv(fd, body_buf + got, want - got);
-        if (n <= 0) break; /* idle timeout or peer closed early; keep what we have */
+        ssize_t n = fr_sock_recv(fd, body + got, want - got);
+        if (n <= 0) goto fail;
         got += (size_t)n;
     }
-    body_buf[got] = '\0';
-    req->body = body_buf;
+    body[want] = '\0';
+    req->body = body;
+    return 0;
+
+fail:
+    if (req->arena) fr_arena_destroy(req->arena);
+    req->arena = NULL;
+    return -1;
 }
 
 int64_t fr_http_accept(int64_t server) {
@@ -383,14 +439,15 @@ int64_t fr_http_accept(int64_t server) {
 
     char buf[4096];
     size_t total_len = 0, header_len = 0;
-    if (recv_until_headers((int)client, buf, sizeof(buf), &total_len, &header_len) < 0) {
+    fr_http_req_t req = {0};
+    if (recv_until_headers((int)client, buf, sizeof(buf), &total_len, &header_len) < 0 ||
+        parse_http_request((int)client, buf, total_len, header_len, &req) < 0) {
         fr_tcp_close(client);
         return -1;
     }
 
-    g_reqs[client].sock = client;
-    g_reqs[client].arena = NULL;
-    parse_http_request((int)client, buf, total_len, header_len, &g_reqs[client]);
+    req.sock = client;
+    g_reqs[client] = req;
     return client;
 }
 
@@ -424,10 +481,10 @@ void fr_http_respond(int64_t req, int64_t status, const char *body) {
 
     if (blen > 0 && (size_t)hlen + blen < sizeof(out)) {
         memcpy(out + hlen, body, blen);
-        tcp_send_all((int)g_reqs[req].sock, out, (size_t)hlen + blen);
+        tcp_send_all((fr_socket_t)g_reqs[req].sock, out, (size_t)hlen + blen);
     } else {
-        tcp_send_all((int)g_reqs[req].sock, out, (size_t)hlen);
-        if (blen > 0) tcp_send_all((int)g_reqs[req].sock, body, blen);
+        tcp_send_all((fr_socket_t)g_reqs[req].sock, out, (size_t)hlen);
+        if (blen > 0) tcp_send_all((fr_socket_t)g_reqs[req].sock, body, blen);
     }
 }
 
@@ -442,9 +499,10 @@ void fr_http_close(int64_t req) {
         fr_arena_destroy(g_reqs[req].arena);
         g_reqs[req].arena = NULL;
     }
-    fr_tcp_close(g_reqs[req].sock);
+    int64_t sock = g_reqs[req].sock;
     g_reqs[req].sock = -1;
     g_reqs[req].body = NULL;
+    fr_tcp_close(sock);
 }
 
 void fr_http_server_close(int64_t server) {

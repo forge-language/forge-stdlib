@@ -1,5 +1,8 @@
 #include "forge/io.h"
 #include "forge/arena.h"
+#include "text_buffer.h"
+#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,29 +13,12 @@
 #include <unistd.h>
 #endif
 
-static char *io_alloc(size_t n) {
-    char *p = (char *)fr_arena_alloc(fr_arena_tls(), n, 1);
-    if (p) p[0] = '\0';
-    return p;
-}
-
-static char *io_strdup(const char *s) {
-    if (!s) s = "";
-    size_t n = strlen(s);
-    char *out = io_alloc(n + 1);
-    if (!out) return NULL;
-    memcpy(out, s, n + 1);
-    return out;
-}
-
-static char *io_trim_newline(const char *s) {
-    if (!s) return io_strdup("");
-    size_t n = strlen(s);
-    while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r')) n--;
-    char *out = io_alloc(n + 1);
-    if (!out) return NULL;
-    if (n > 0) memcpy(out, s, n);
-    out[n] = '\0';
+static char *io_copy(const char *s, size_t len) {
+    char *out = fr_arena_alloc(fr_arena_tls(), len + 1, 1);
+    if (out) {
+        if (len) memcpy(out, s, len);
+        out[len] = '\0';
+    }
     return out;
 }
 
@@ -78,8 +64,10 @@ void fr_io_flush_err(void) {
 
 char *fr_io_read_line(void) {
     char buf[4096];
-    if (!fgets(buf, sizeof(buf), stdin)) return io_strdup("");
-    return io_trim_newline(buf);
+    if (!fgets(buf, sizeof(buf), stdin)) return io_copy("", 0);
+    size_t len = strlen(buf);
+    while (len && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) --len;
+    return io_copy(buf, len);
 }
 
 int64_t fr_io_read_char(void) {
@@ -91,25 +79,22 @@ int64_t fr_io_read_char(void) {
 char *fr_io_read_stdin(void) {
     size_t cap = 4096, len = 0;
     char *buf = (char *)malloc(cap);
-    if (!buf) return io_strdup("");
+    if (!buf) return io_copy("", 0);
     char chunk[1024];
-    while (fgets(chunk, sizeof(chunk), stdin)) {
-        size_t n = strlen(chunk);
-        if (len + n + 1 > cap) {
-            cap *= 2;
-            while (len + n + 1 > cap) cap *= 2;
-            char *nb = (char *)realloc(buf, cap);
-            if (!nb) {
+    for (;;) {
+        char *dst = cap - len >= sizeof(chunk) ? buf + len : chunk;
+        if (!fgets(dst, sizeof(chunk), stdin)) break;
+        size_t n = strlen(dst);
+        if (dst == chunk) {
+            if (!text_reserve(&buf, &cap, len, n)) {
                 free(buf);
-                return io_strdup("");
+                return io_copy("", 0);
             }
-            buf = nb;
+            memcpy(buf + len, chunk, n);
         }
-        memcpy(buf + len, chunk, n);
         len += n;
     }
-    buf[len] = '\0';
-    char *out = io_strdup(buf);
+    char *out = io_copy(buf, len);
     free(buf);
     return out;
 }
@@ -121,10 +106,14 @@ char *fr_io_prompt(const char *msg) {
 }
 
 int64_t fr_io_write_fd(int64_t fd, const char *text) {
+    if (fd < 0 || fd > INT_MAX) {
+        errno = EBADF;
+        return -1;
+    }
     if (!text) text = "";
     size_t n = strlen(text);
 #if defined(_WIN32)
-    int wrote = _write((int)fd, text, (unsigned)n);
+    int wrote = _write((int)fd, text, n > INT_MAX ? INT_MAX : (unsigned)n);
 #else
     ssize_t wrote = write((int)fd, text, n);
 #endif
@@ -133,10 +122,15 @@ int64_t fr_io_write_fd(int64_t fd, const char *text) {
 }
 
 char *fr_io_read_fd(int64_t fd, int64_t max_bytes) {
+    if (fd < 0 || fd > INT_MAX) {
+        char *empty = io_copy("", 0);
+        if (empty) errno = EBADF;
+        return empty;
+    }
     if (max_bytes <= 0) max_bytes = 4096;
     if (max_bytes > 1024 * 1024) max_bytes = 1024 * 1024;
     char *buf = (char *)malloc((size_t)max_bytes + 1);
-    if (!buf) return io_strdup("");
+    if (!buf) return io_copy("", 0);
 #if defined(_WIN32)
     int n = (int)_read((int)fd, buf, (unsigned)max_bytes);
 #else
@@ -144,10 +138,10 @@ char *fr_io_read_fd(int64_t fd, int64_t max_bytes) {
 #endif
     if (n <= 0) {
         free(buf);
-        return io_strdup("");
+        return io_copy("", 0);
     }
     buf[n] = '\0';
-    char *out = io_strdup(buf);
+    char *out = io_copy(buf, strlen(buf));
     free(buf);
     return out;
 }

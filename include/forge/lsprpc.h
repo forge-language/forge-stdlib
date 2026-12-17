@@ -2,6 +2,9 @@
 #define FORGE_LSPRPC_H
 #include <stdint.h>
 
+/* Returns the next complete 1..1 MiB body, accepting LF or CRLF headers.
+ * Empty means EOF or a framing/I/O error; the reader then stays empty without
+ * consuming more input. Headers are limited to 8 KiB. Do not mix with poll. */
 const char *fr_lsp_read_message(void);
 void fr_lsp_write_message(const char *body);
 

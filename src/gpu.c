@@ -1,8 +1,13 @@
 #include "forge/gpu.h"
 #include "forge/arena.h"
+#include "gpu_sizes.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static char *gpu_strdup(const char *s) {
+    return fr_arena_strdup(fr_arena_tls(), s);
+}
 
 #if defined(FORGE_HAS_OPENCL)
 #ifdef __APPLE__
@@ -44,15 +49,6 @@ static const char *GPU_BUILTIN_SRC =
     "    if (i < n) out[i] = a[i] * b[i];\n"
     "}\n";
 
-static char *gpu_strdup(const char *s) {
-    if (!s) return NULL;
-    size_t n = strlen(s) + 1;
-    char *out = (char *)fr_arena_alloc(fr_arena_tls(), n, 1);
-    if (!out) return NULL;
-    memcpy(out, s, n);
-    return out;
-}
-
 static int gpu_check(cl_int err, const char *where) {
     if (err == CL_SUCCESS) return 0;
     fprintf(stderr, "forge gpu: %s failed (%d)\n", where, (int)err);
@@ -77,7 +73,7 @@ static int gpu_init(void) {
             return -1;
     }
 
-    g_device_count = (int)dev_count;
+    g_device_count = dev_count > GPU_MAX_DEVICES ? GPU_MAX_DEVICES : (int)dev_count;
     g_device = g_devices[0];
     g_selected = 0;
 
@@ -126,9 +122,9 @@ static int gpu_launch_builtin(const char *kernel, int64_t a, int64_t b, int64_t 
     cl_mem mb = gpu_cl_mem(b);
     cl_mem mout = gpu_cl_mem(out);
     if (!ma || !mb || !mout) return -1;
-    if ((size_t)(count * 4) > g_buffers[a].bytes ||
-        (size_t)(count * 4) > g_buffers[b].bytes ||
-        (size_t)(count * 4) > g_buffers[out].bytes)
+    if (!gpu_i32_count_fits(count, g_buffers[a].bytes) ||
+        !gpu_i32_count_fits(count, g_buffers[b].bytes) ||
+        !gpu_i32_count_fits(count, g_buffers[out].bytes))
         return -1;
 
     cl_int err;
@@ -138,8 +134,8 @@ static int gpu_launch_builtin(const char *kernel, int64_t a, int64_t b, int64_t 
     err  = clSetKernelArg(k, 0, sizeof(cl_mem), &ma);
     err |= clSetKernelArg(k, 1, sizeof(cl_mem), &mb);
     err |= clSetKernelArg(k, 2, sizeof(cl_mem), &mout);
-    int n = (int)count;
-    err |= clSetKernelArg(k, 3, sizeof(int), &n);
+    cl_int n = (cl_int)count;
+    err |= clSetKernelArg(k, 3, sizeof(n), &n);
     if (gpu_check(err, "clSetKernelArg")) {
         clReleaseKernel(k);
         return -1;
@@ -193,7 +189,7 @@ int64_t fr_gpu_select_device(int64_t device_id) {
 }
 
 int64_t fr_gpu_alloc(int64_t bytes) {
-    if (gpu_init() != 0 || bytes <= 0) return -1;
+    if (gpu_init() != 0 || bytes <= 0 || (uint64_t)bytes > SIZE_MAX) return -1;
     int slot = -1;
     for (int i = 0; i < GPU_MAX_BUFFERS; i++) {
         if (!g_buffers[i].in_use) {
@@ -227,7 +223,7 @@ int64_t fr_gpu_copy(int64_t dst, int64_t src, int64_t bytes) {
     cl_mem md = gpu_cl_mem(dst);
     cl_mem ms = gpu_cl_mem(src);
     if (!md || !ms) return -1;
-    if ((size_t)bytes > g_buffers[dst].bytes || (size_t)bytes > g_buffers[src].bytes) return -1;
+    if ((uint64_t)bytes > g_buffers[dst].bytes || (uint64_t)bytes > g_buffers[src].bytes) return -1;
     return gpu_check(clEnqueueCopyBuffer(g_queue, ms, md, 0, 0, (size_t)bytes, 0, NULL, NULL),
                      "clEnqueueCopyBuffer");
 }
@@ -240,17 +236,17 @@ void fr_gpu_sync(void) {
 int64_t fr_gpu_fill_i32(int64_t buffer, int64_t value, int64_t count) {
     if (gpu_init() != 0 || count < 0) return -1;
     cl_mem mem = gpu_cl_mem(buffer);
-    if (!mem || (size_t)(count * 4) > g_buffers[buffer].bytes) return -1;
+    if (!mem || !gpu_i32_count_fits(count, g_buffers[buffer].bytes)) return -1;
 
     cl_int err;
     cl_kernel k = clCreateKernel(g_builtins, "fill_i32", &err);
     if (gpu_check(err, "clCreateKernel(fill_i32)")) return -1;
 
-    int v = (int)value;
-    int n = (int)count;
+    cl_int v = (cl_int)value;
+    cl_int n = (cl_int)count;
     err  = clSetKernelArg(k, 0, sizeof(cl_mem), &mem);
-    err |= clSetKernelArg(k, 1, sizeof(int), &v);
-    err |= clSetKernelArg(k, 2, sizeof(int), &n);
+    err |= clSetKernelArg(k, 1, sizeof(v), &v);
+    err |= clSetKernelArg(k, 2, sizeof(n), &n);
     if (gpu_check(err, "clSetKernelArg(fill_i32)")) {
         clReleaseKernel(k);
         return -1;
@@ -265,9 +261,10 @@ int64_t fr_gpu_fill_i32(int64_t buffer, int64_t value, int64_t count) {
 int64_t fr_gpu_write_i32(int64_t buffer, int64_t index, int64_t value) {
     if (gpu_init() != 0 || index < 0) return -1;
     gpu_buffer_t *b = gpu_buf(buffer);
-    if (!b || (size_t)((index + 1) * 4) > b->bytes) return -1;
-    int v = (int)value;
-    return gpu_check(clEnqueueWriteBuffer(g_queue, b->mem, CL_TRUE, (size_t)index * 4, sizeof(int),
+    size_t offset;
+    if (!b || !gpu_i32_offset(index, b->bytes, &offset)) return -1;
+    cl_int v = (cl_int)value;
+    return gpu_check(clEnqueueWriteBuffer(g_queue, b->mem, CL_TRUE, offset, sizeof(v),
                                           &v, 0, NULL, NULL),
                      "clEnqueueWriteBuffer");
 }
@@ -275,9 +272,10 @@ int64_t fr_gpu_write_i32(int64_t buffer, int64_t index, int64_t value) {
 int64_t fr_gpu_read_i32(int64_t buffer, int64_t index) {
     if (gpu_init() != 0 || index < 0) return 0;
     gpu_buffer_t *b = gpu_buf(buffer);
-    if (!b || (size_t)((index + 1) * 4) > b->bytes) return 0;
-    int v = 0;
-    if (gpu_check(clEnqueueReadBuffer(g_queue, b->mem, CL_TRUE, (size_t)index * 4, sizeof(int),
+    size_t offset;
+    if (!b || !gpu_i32_offset(index, b->bytes, &offset)) return 0;
+    cl_int v = 0;
+    if (gpu_check(clEnqueueReadBuffer(g_queue, b->mem, CL_TRUE, offset, sizeof(v),
                                       &v, 0, NULL, NULL),
                   "clEnqueueReadBuffer"))
         return 0;
@@ -294,7 +292,7 @@ int64_t fr_gpu_mul_i32(int64_t a, int64_t b, int64_t out, int64_t count) {
 
 int64_t fr_gpu_run_kernel(const char *source, const char *kernel_name,
                           int64_t arg0, int64_t arg1, int64_t arg2, int64_t count) {
-    if (gpu_init() != 0 || !source || !kernel_name || count < 0) return -1;
+    if (gpu_init() != 0 || !source || !kernel_name || count < 0 || count > INT32_MAX) return -1;
     cl_mem m0 = gpu_cl_mem(arg0);
     cl_mem m1 = gpu_cl_mem(arg1);
     cl_mem m2 = gpu_cl_mem(arg2);
@@ -315,11 +313,11 @@ int64_t fr_gpu_run_kernel(const char *source, const char *kernel_name,
         return -1;
     }
 
-    int n = (int)count;
+    cl_int n = (cl_int)count;
     err  = clSetKernelArg(k, 0, sizeof(cl_mem), &m0);
     err |= clSetKernelArg(k, 1, sizeof(cl_mem), &m1);
     err |= clSetKernelArg(k, 2, sizeof(cl_mem), &m2);
-    err |= clSetKernelArg(k, 3, sizeof(int), &n);
+    err |= clSetKernelArg(k, 3, sizeof(n), &n);
 
     size_t global = (size_t)count;
     if (!gpu_check(err, "clSetKernelArg(custom)"))
@@ -332,15 +330,6 @@ int64_t fr_gpu_run_kernel(const char *source, const char *kernel_name,
 }
 
 #else /* !FORGE_HAS_OPENCL */
-
-static char *gpu_strdup(const char *s) {
-    if (!s) return NULL;
-    size_t n = strlen(s) + 1;
-    char *out = (char *)fr_arena_alloc(fr_arena_tls(), n, 1);
-    if (!out) return NULL;
-    memcpy(out, s, n);
-    return out;
-}
 
 int64_t fr_gpu_available(void) { return 0; }
 const char *fr_gpu_backend(void) { return gpu_strdup("none"); }

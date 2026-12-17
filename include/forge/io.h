@@ -19,7 +19,10 @@ int64_t fr_io_read_char(void);
 char *fr_io_read_stdin(void);
 char *fr_io_prompt(const char *msg);
 
+/* Descriptors outside [0, INT_MAX] return -1 with errno set to EBADF. */
 int64_t fr_io_write_fd(int64_t fd, const char *text);
+/* EOF and errors return an arena-allocated empty string, or NULL if allocation fails.
+ * A descriptor outside [0, INT_MAX] sets EBADF when the empty string is returned. */
 char *fr_io_read_fd(int64_t fd, int64_t max_bytes);
 
 int64_t fr_io_stdin_fd(void);

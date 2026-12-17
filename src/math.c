@@ -1,7 +1,9 @@
 #include "forge/math.h"
 #include <math.h>
+#include <string.h>
 
 int64_t fr_abs_i(int64_t n) {
+    if (n == INT64_MIN) return INT64_MIN;
     return n < 0 ? -n : n;
 }
 
@@ -25,7 +27,14 @@ int64_t fr_clamp_i(int64_t v, int64_t lo, int64_t hi) {
 
 int64_t fr_pow_i(int64_t base, int64_t exp) {
     if (exp < 0) return 0;
-    int64_t r = 1;
-    while (exp-- > 0) r *= base;
-    return r;
+    uint64_t result = 1;
+    uint64_t factor = (uint64_t)base;
+    while (exp > 0) {
+        if (exp & 1) result *= factor;
+        factor *= factor;
+        exp >>= 1;
+    }
+    int64_t value;
+    memcpy(&value, &result, sizeof(value));
+    return value;
 }

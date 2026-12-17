@@ -6,6 +6,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef FORGE_TEST_ARENA_FAILURE
+static int fail_allocation;
+void *__real_fr_arena_alloc(fr_arena_t *, size_t, size_t);
+void *__wrap_fr_arena_alloc(fr_arena_t *a, size_t n, size_t align) {
+    return fail_allocation ? NULL : __real_fr_arena_alloc(a, n, align);
+}
+#endif
+
 static void string_case(const char *raw, const char *expected) {
     char json[1024];
     snprintf(json,sizeof(json),"{\"value\":%s}",raw);
@@ -30,6 +38,62 @@ static void invalid_case(const char *raw) {
     fr_arena_reset(fr_arena_tls());
 }
 int main(void) {
+#ifdef FORGE_TEST_ARENA_FAILURE
+    fail_allocation = 1;
+    errno = 0;
+    assert(strcmp(fr_json_array_item("[42]", 0), "") == 0 && errno == ENOMEM);
+    errno = 0;
+    assert(strcmp(fr_json_get_path_string("{\"port\":42}", "port"), "") == 0 && errno == ENOMEM);
+    errno = 0;
+    assert(strcmp(fr_json_get_path_string("{\"v\":\"unfinished}", "v"), "") == 0 && errno == ENOMEM);
+    errno = 0;
+    assert(fr_json_get_path_int("{\"n\":42}", "n") == 0 && errno == ENOMEM);
+    fail_allocation = 0;
+    assert(strcmp(fr_json_array_item("[42]", 0), "42") == 0);
+#endif
+    char document[] = "{\"p\":{\"v\":\"a\\n\",\"array\":[1,2]}}";
+    const char *quoted = fr_json_get_path_raw(document, "p.v");
+    const char *decoded = fr_json_get_path_string(document, "p.v.");
+    const char *items = fr_json_get_path_string(document, "p.array");
+    assert(strcmp(fr_json_get_path_string(document, "p.array.0"), "") == 0 && errno == 0);
+    assert(strcmp(fr_json_get_path_raw(document, ""), document) == 0);
+    memset(document, 0, sizeof(document));
+    assert(strcmp(quoted, "\"a\\n\"") == 0 && strcmp(decoded, "a\n") == 0);
+    assert(strcmp(items, "[1,2]") == 0);
+    for (size_t n = 0; n <= 8; n++) {
+        char name[12], value[12], array_text[128];
+        memset(name, '\\', n);
+        name[n] = '"';
+        name[n + 1] = '\0';
+        memset(value, '\\', n);
+        value[n] = '\0';
+        char *field = fr_json_stringify_str(name, value);
+        assert(field);
+        snprintf(array_text, sizeof(array_text), "[%s,\"tail\"]", field);
+        assert(fr_json_array_len(array_text) == 2);
+        const char *item = fr_json_array_item(array_text, 0);
+        assert(strcmp(item, field) == 0);
+        errno = ERANGE;
+        assert(strcmp(fr_json_get_path_string(item, name), value) == 0 && errno == 0);
+        assert(strcmp(fr_json_array_item(array_text, 1), "\"tail\"") == 0);
+        free(field);
+    }
+    char key[513];
+    memset(key, 'k', sizeof(key) - 2);
+    key[511] = '"';
+    key[512] = '\0';
+    char *encoded = fr_json_stringify_int(key, INT64_MIN);
+    assert(encoded && strncmp(encoded + 2, key, 511) == 0);
+    assert(fr_json_get_path_int(encoded, key) == INT64_MIN);
+    assert(strcmp(encoded + 513, "\\\"" "\":-9223372036854775808}") == 0);
+    free(encoded);
+    key[511] = 'x';
+    encoded = fr_json_stringify_str(key, "value");
+    assert(encoded && strcmp(fr_json_get_string(encoded, key), "value") == 0);
+    assert(strcmp(fr_json_get_path_string(encoded, key), "value") == 0);
+    key[511] = 'y';
+    assert(strcmp(fr_json_get_path_string(encoded, key), "") == 0);
+    free(encoded);
     string_case("\"\"","");
     string_case("\"ASCII\"","ASCII");
     string_case("\"한글😀\"","한글😀");
@@ -62,6 +126,10 @@ int main(void) {
     assert(strcmp(fr_json_get_path_string("{\"bad\\uDC00\":1}","missing"),"")==0 && errno==EINVAL);
     char *roundtrip=fr_json_stringify_str("value","한😀 \"slash\\\n\b\f");
     assert(roundtrip && strcmp(fr_json_get_string(roundtrip,"value"),"한😀 \"slash\\\n\b\f")==0);
+    free(roundtrip);
+    roundtrip=fr_json_stringify_str("", "\x01\b\t\n\f\r\x1f\"\\x");
+    assert(roundtrip && strcmp(roundtrip,
+        "{\"\":\"\\u0001\\b\\t\\n\\f\\r\\u001f\\\"\\\\x\"}")==0);
     free(roundtrip);
     assert(strcmp(fr_json_get_path_string("{\"number\":42}","number"),"42")==0);
     assert(strcmp(fr_json_get_path_string("{}","missing"),"")==0);
