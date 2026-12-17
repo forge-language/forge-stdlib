@@ -1,5 +1,11 @@
 # Forge standard library
 
+String views, builders, mutexes, native threads and commands use opaque int64
+ tokens. Older SDK headers and generated C are incompatible. Regenerate C and
+rebuild all clients with matching headers and libraries. Views borrow their
+source bytes: resetting either arena invalidates them. Callers must keep
+non-arena sources alive. Pins protect lifetime, not concurrent mutation.
+
 Independent native C library extracted from [Forge](https://github.com/forge-language/forge)
 commit `725aefb`. Apache-2.0; bundled third-party files keep their original notices.
 

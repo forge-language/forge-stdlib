@@ -41,6 +41,14 @@ static char *command_copy(const char *text) {
     return copy;
 }
 
+#include "forge/handle.h"
+
+static void command_destroy(void *ptr) {
+    os_command_t *command = ptr;
+    for (size_t i = 0; i < command->argc; i++) free(command->argv[i]);
+    free(command);
+}
+
 int64_t fr_os_command(const char *program) {
     if (!program || !*program) return 0;
     os_command_t *command = calloc(1, sizeof(*command));
@@ -48,23 +56,24 @@ int64_t fr_os_command(const char *program) {
     command->argv[0] = command_copy(program);
     if (!command->argv[0]) { free(command); return 0; }
     command->argc = 1;
-    return (int64_t)(intptr_t)command;
+    int64_t h = fr_handle_new(FR_HANDLE_COMMAND, command, command_destroy);
+    if (!h) command_destroy(command);
+    return h;
 }
 
 int64_t fr_os_command_arg(int64_t handle, const char *arg) {
-    os_command_t *command = (os_command_t *)(intptr_t)handle;
-    if (!command || command->argc > COMMAND_ARG_LIMIT) return 0;
-    char *copy = command_copy(arg);
-    if (!copy) return 0;
-    command->argv[command->argc++] = copy;
-    return 1;
+    os_command_t *command = fr_handle_pin(handle, FR_HANDLE_COMMAND);
+    if (!command) return 0;
+    char *copy = command->argc <= COMMAND_ARG_LIMIT ? command_copy(arg) : NULL;
+    if (copy) command->argv[command->argc++] = copy;
+    fr_handle_unpin(handle);
+    return copy != NULL;
 }
 
 void fr_os_command_free(int64_t handle) {
-    os_command_t *command = (os_command_t *)(intptr_t)handle;
-    if (!command) return;
-    for (size_t i = 0; i < command->argc; i++) free(command->argv[i]);
-    free(command);
+    if (!fr_handle_pin(handle, FR_HANDLE_COMMAND)) return;
+    fr_handle_retire_deferred(handle);
+    fr_handle_unpin(handle);
 }
 
 #ifdef _WIN32
@@ -132,9 +141,17 @@ static wchar_t *command_line(const os_command_t *command) {
 }
 #endif
 
+static int64_t command_run(os_command_t *command);
+
 int64_t fr_os_command_run(int64_t handle) {
-    os_command_t *command = (os_command_t *)(intptr_t)handle;
+    os_command_t *command = fr_handle_pin(handle, FR_HANDLE_COMMAND);
     if (!command) return 126;
+    int64_t result = command_run(command);
+    fr_handle_unpin(handle);
+    return result;
+}
+
+static int64_t command_run(os_command_t *command) {
 #ifdef _WIN32
     wchar_t *line = command_line(command);
     if (!line) return 126;

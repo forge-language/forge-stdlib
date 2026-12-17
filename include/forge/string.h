@@ -21,9 +21,9 @@ char *fr_str_from_int(int64_t n);
 void fr_str_arena_reset(void);
 /* Opaque handles in the current coroutine arena, otherwise the thread arena:
  * valid only until fr_str_arena_reset(). Views
- * borrow immutable NUL-terminated bytes; the source must outlive the view.
- * Zero is a failed/empty handle. These are trusted runtime handles, not IDs
- * that can be reconstructed from arbitrary integers. */
+ * borrow immutable bytes. Resetting either owning arena invalidates a view.
+ * Literal or external bytes must outlive the view. Constructors return zero
+ * on failure, including when either arena is closing. */
 int64_t fr_str_view(const char *s);
 int64_t fr_str_view_len(int64_t view);
 int64_t fr_str_view_at(int64_t view, int64_t index);
@@ -64,54 +64,18 @@ int64_t fr_str_builder_append(int64_t builder, const char *s);
 int64_t fr_str_builder_append_view(int64_t builder, int64_t view,
                                    int64_t start, int64_t len);
 int64_t fr_str_builder_char(int64_t builder, int64_t ch);
-#ifndef FORGE_STRING_NO_INLINE
-static inline int64_t fr_detail_str_builder_append(int64_t handle, const char *s) {
-    fr_detail_str_builder *builder = (fr_detail_str_builder *)(intptr_t)handle;
-    if (!builder) return 0;
-    size_t len = s ? strlen(s) : 0;
-    if (fr_detail_str_builder_try_append(builder, s, len)) return handle;
-    return fr_str_builder_append(handle, s);
-}
-static inline int64_t fr_detail_str_builder_append_view(int64_t handle,
-                                                        int64_t view_handle,
-                                                        int64_t start,
-                                                        int64_t len) {
-    fr_detail_str_builder *builder = (fr_detail_str_builder *)(intptr_t)handle;
-    const fr_detail_str_view *view = (const fr_detail_str_view *)(intptr_t)view_handle;
-    size_t offset, count;
-    if (!builder || !fr_detail_str_view_range(view, start, len, &offset, &count))
-        return 0;
-    const char *data = count ? view->data + offset : NULL;
-    if (fr_detail_str_builder_try_append(builder, data, count)) return handle;
-    return fr_str_builder_append_view(handle, view_handle, start, len);
-}
-static inline int64_t fr_detail_str_builder_char(int64_t handle, int64_t ch) {
-    fr_detail_str_builder *builder = (fr_detail_str_builder *)(intptr_t)handle;
-    if (!builder || ch <= 0 || ch > 255) return 0;
-    /* Subtraction keeps the spare-capacity test free of size_t overflow.
-     * Valid builders have data whenever capacity is nonzero. */
-    if (builder->cap > builder->len && builder->cap - builder->len > 1) {
-        builder->data[builder->len++] = (char)ch;
-        return handle;
-    }
-    return fr_str_builder_char(handle, ch);
-}
-#define fr_str_builder_char(builder, ch) fr_detail_str_builder_char((builder), (ch))
-#define fr_str_builder_append(builder, s) fr_detail_str_builder_append((builder), (s))
-#define fr_str_builder_append_view(builder, view, start, len) \
-    fr_detail_str_builder_append_view((builder), (view), (start), (len))
-#endif
-/* Internal escape hatch for compiler-generated dead-temporary append loops.
- * Keep this available in ABI-only mode because generated code may still use
- * the borrowed builder buffer during its allocation-failure fallback. The
- * caller must stop mutating the builder before using this pointer. */
+/* Borrowed only until the builder arena resets. */
 static inline const char *fr_detail_str_builder_current(int64_t handle) {
-    fr_detail_str_builder *builder = (fr_detail_str_builder *)(intptr_t)handle;
-    if (!builder) return NULL;
-    if (!builder->data) return "";
-    if (builder->len >= builder->cap) return NULL;
-    builder->data[builder->len] = '\0';
-    return builder->data;
+    fr_detail_str_builder *b = (fr_detail_str_builder *)fr_handle_pin(handle, FR_HANDLE_BUILDER);
+    if (!b) return NULL;
+    const char *result = NULL;
+    if (!b->data) result = "";
+    else if (b->len < b->cap) {
+        b->data[b->len] = '\0';
+        result = b->data;
+    }
+    fr_handle_unpin(handle);
+    return result;
 }
 char *fr_str_builder_finish(int64_t builder);
 /* Return an immutable snapshot by detaching the current buffer, then reset the

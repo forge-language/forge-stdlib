@@ -95,9 +95,48 @@ static void cached_immutable_append_paths(void) {
     assert(fr_str_view_len(once) == 1);
 }
 
+static void from_int_paths(void) {
+    static const struct {
+        int64_t value;
+        const char *text;
+    } cases[] = {
+        {INT64_MIN, "-9223372036854775808"},
+        {-100, "-100"}, {-99, "-99"}, {-10, "-10"}, {-9, "-9"},
+        {-1, "-1"}, {0, "0"}, {1, "1"}, {9, "9"}, {10, "10"},
+        {99, "99"}, {100, "100"}, {INT64_MAX, "9223372036854775807"},
+    };
+    char *previous = NULL;
+    const char *previous_text = NULL;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        char *text = fr_str_from_int(cases[i].value);
+        assert(text && strcmp(text, cases[i].text) == 0);
+        if (previous) assert(strcmp(previous, previous_text) == 0);
+        previous = text;
+        previous_text = cases[i].text;
+    }
+}
+
+static void checked_byte_indices(void) {
+    char text[] = {'A', (char)0x80, (char)0xff, '\0', 'Z', '\0'};
+    assert(fr_str_char_at(NULL, 0) == -1);
+    assert(fr_str_char_at("", 0) == -1);
+    assert(fr_str_char_at(text, 1) == 128);
+    assert(fr_str_char_at(text, 2) == 255);
+    const int64_t invalid[] = {INT64_MIN, -1, 3, 4, UINT32_MAX,
+                               INT64_C(4294967296), INT64_C(4294967297), INT64_MAX};
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i)
+        assert(fr_str_char_at(text, invalid[i]) == -1);
+    text[3] = 'B';
+    assert(fr_str_char_at(text, 4) == 'Z');
+    text[0] = '\0';
+    assert(fr_str_char_at(text, 4) == -1);
+}
+
 int main(void) {
+    checked_byte_indices();
     checked_append_paths();
     cached_immutable_append_paths();
+    from_int_paths();
     int64_t v = fr_str_view("한글😀");
     assert(v && fr_str_view_len(v) == 10);
     /* Existing binaries/function pointers retain the external ABI. Compare
@@ -250,9 +289,21 @@ int main(void) {
     char *large = fr_str_builder_finish(b);
     assert(strlen(large) == 100010 && large[100009] == 'A');
     assert(strcmp(snapshot, "한글") == 0);
-    /* The old substring API must clamp without overflowing start+len. */
-    assert(strcmp(fr_str_sub("abc", 1, INT64_MAX), "bc") == 0);
+    char input[] = "a\xc3\xa9z";
+    char *accent = fr_str_sub(input, 1, 2);
+    char *slice = fr_str_sub(input, 2, INT64_MAX);
+    assert(accent && slice && strcmp(accent, "\xc3\xa9") == 0);
+    assert(strcmp(slice, "\xa9z") == 0);
+    input[2] = '!';
+    accent[1] = '?';
+    assert(strcmp(slice, "\xa9z") == 0 && input[2] == '!');
+    assert(strcmp(fr_str_sub(input, INT64_MAX, INT64_MAX), "") == 0);
+    assert(strcmp(fr_str_sub(input, INT64_MAX, 0), "") == 0);
+    assert(fr_str_sub(NULL, 0, 0) == NULL && fr_str_sub(input, -1, 3) == NULL);
+    assert(fr_str_sub(input, 1, -1) == NULL);
     fr_str_arena_reset();
+    assert(fr_str_view_len(v) == 0);
+    assert(fr_str_view_len(12345) == 0);
     b = fr_str_builder();
     assert(fr_str_builder_append(b, "after reset") == b);
     assert(strcmp(fr_str_builder_finish(b), "after reset") == 0);
