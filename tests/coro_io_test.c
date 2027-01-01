@@ -1,3 +1,4 @@
+#include "forge/platform.h"
 #include "forge/fs.h"
 #include "forge/http.h"
 #include "forge/os.h"
@@ -26,7 +27,7 @@ static int bound_port(int64_t server) {
 #else
     socklen_t len = sizeof(addr);
 #endif
-    CHECK(getsockname((int)server, (struct sockaddr *)&addr, &len) == 0);
+    CHECK(getsockname((fr_socket_t)server, (struct sockaddr *)&addr, &len) == 0);
     return (int)ntohs(addr.sin_port);
 }
 

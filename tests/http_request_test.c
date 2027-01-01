@@ -83,6 +83,7 @@ static void check_request(fr_socket_t server, int port, const char *wire,
     }
     int64_t next = -1;
     if (!method) {
+        assert(fr_sock_set_recv_timeout(peer, 2000) == 0);
 #ifdef FORGE_OS_WINDOWS
         assert(shutdown(peer, SD_SEND) == 0);
 #else
@@ -102,7 +103,6 @@ static void check_request(fr_socket_t server, int port, const char *wire,
     } else {
         assert(request >= 0 && !strcmp(fr_http_req_path(request), "/next"));
         char byte;
-        assert(fr_sock_set_recv_timeout(peer, 2000) == 0);
         assert(fr_sock_recv(peer, &byte, 1) == 0);
         fr_http_close(request);
         fr_tcp_close(next);

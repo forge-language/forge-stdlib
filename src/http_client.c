@@ -73,7 +73,12 @@ static int valid_request_target(const char *p, const char *end) {
 static int valid_host(fr_http_client_request_t *r) {
     struct in_addr v4;
     r->address = inet_pton(AF_INET, r->host, &v4) == 1;
-    if (r->address) return 1;
+    if (r->address) {
+        /* Require canonical dotted decimal even on permissive platforms. */
+        char canonical[INET_ADDRSTRLEN];
+        return inet_ntop(AF_INET, &v4, canonical, sizeof(canonical)) &&
+               strcmp(canonical, r->host) == 0;
+    }
     for (const char *p = r->host; *p; ++p) {
         unsigned char c = (unsigned char)*p;
         if (c == '.' ? p == r->host || p[-1] == '.' : !(c < 0x80 && isalnum(c)) && c != '-' && c != '_')
@@ -102,7 +107,9 @@ static int parse_authority(const char *authority, const char *target, fr_http_cl
     memcpy(r->host, host, host_len);
     r->host[host_len] = '\0';
     struct in6_addr address;
-    if (v6) r->address = inet_pton(AF_INET6, r->host, &address) == 1;
+    if (v6) r->address = strchr(r->host, ':') &&
+                         !r->host[strspn(r->host, "0123456789abcdefABCDEF:.")] &&
+                         inet_pton(AF_INET6, r->host, &address) == 1;
     if (v6 ? !r->address : !valid_host(r)) return 0;
 
     r->port = r->tls ? 443 : 80;
