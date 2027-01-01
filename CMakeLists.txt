@@ -54,6 +54,7 @@ add_library(forge_std STATIC
     src/fs.c
     src/gpu.c
     src/http.c
+    src/http_client.c
     src/http_routing.c
     src/http_tls.c
     src/http_uring.c
@@ -61,10 +62,13 @@ add_library(forge_std STATIC
     src/json.c
     src/lsprpc.c
     src/math.c
+    src/number_text.c
     src/os.c
     src/process.c
+    src/sockets.c
     src/string.c
     src/tcp.c
+    src/text.c
     src/threading.c
     src/time.c
     src/udp.c
@@ -150,6 +154,8 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
 endif()
 install(TARGETS forge_std EXPORT ForgeStdTargets ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+# Modules written in Forge. The compiler looks for them at this fixed path.
+install(DIRECTORY forge/ DESTINATION share/forge/std FILES_MATCHING PATTERN "*.fg")
 install(FILES "${CMAKE_BINARY_DIR}/lib/forge.link" DESTINATION ${CMAKE_INSTALL_LIBDIR})
 install(EXPORT ForgeStdTargets NAMESPACE ForgeStd:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/ForgeStd)
 set(FORGE_STD_FIND_DEPENDENCIES "")
@@ -166,8 +172,8 @@ install(FILES "${CMAKE_CURRENT_BINARY_DIR}/ForgeStdConfig.cmake"
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/ForgeStd)
 include(CTest)
 if(BUILD_TESTING)
-    target_compile_definitions(forge_std PRIVATE FORGE_TEST_VIEW_HOOK)
-    set(FORGE_STDLIB_TESTS token string buffer_size os fs io json docstore math worker_id thread_mutex http_client http_request lsprpc_read)
+    target_compile_definitions(forge_std PRIVATE FORGE_TEST_VIEW_HOOK FORGE_TEST_HTTP_CLOCK)
+    set(FORGE_STDLIB_TESTS token string number_text characters buffer_size os fs io json docstore math worker_id thread_mutex http_client http_request lsprpc_read coro_io)
     if(UNIX)
         list(APPEND FORGE_STDLIB_TESTS async_process lsprpc_poll process)
     endif()
@@ -200,15 +206,35 @@ if(BUILD_TESTING)
         set_tests_properties(thread_spawn_regressions PROPERTIES TIMEOUT 30)
         target_compile_definitions(http_client_test PRIVATE FORGE_TEST_HTTP_TRANSPORT)
         target_compile_definitions(http_request_test PRIVATE FORGE_TEST_HTTP_FRAGMENTS)
+        if(FORGE_SANITIZE)
+            target_compile_definitions(http_request_test PRIVATE FORGE_HTTP_INSTRUMENTED)
+        endif()
         target_link_options(http_request_test PRIVATE "-Wl,--wrap=fr_sock_recv"
+            "-Wl,--wrap=pthread_cond_wait"
             "-Wl,--wrap=fr_arena_create" "-Wl,--wrap=fr_arena_alloc" "-Wl,--wrap=fr_arena_destroy")
-        target_link_options(http_client_test PRIVATE "-Wl,--wrap=fr_tcp_connect" "-Wl,--wrap=send"
-            "-Wl,--wrap=fr_tcp_recv" "-Wl,--wrap=fr_tcp_close")
+        target_link_options(http_client_test PRIVATE "-Wl,--wrap=getaddrinfo"
+            "-Wl,--wrap=freeaddrinfo" "-Wl,--wrap=poll" "-Wl,--wrap=__poll_chk" "-Wl,--wrap=fr_arena_alloc"
+            "-Wl,--wrap=socket" "-Wl,--wrap=send" "-Wl,--wrap=close")
         target_compile_definitions(docstore_test PRIVATE FORGE_TEST_DOC_ALLOCATION)
         target_link_options(docstore_test PRIVATE "-Wl,--wrap=strdup"
             "-Wl,--wrap=malloc" "-Wl,--wrap=realloc")
         target_compile_definitions(json_test PRIVATE FORGE_TEST_ARENA_FAILURE)
         target_link_options(json_test PRIVATE "-Wl,--wrap=fr_arena_alloc")
+        add_executable(text_test tests/text_test.c)
+        target_link_libraries(text_test PRIVATE ForgeStd::stdlib)
+        target_compile_options(text_test PRIVATE -UNDEBUG)
+        if(FORGE_SANITIZE)
+            target_compile_definitions(text_test PRIVATE FORGE_TEXT_INSTRUMENTED)
+        endif()
+        target_link_options(text_test PRIVATE "-Wl,--wrap=fr_arena_alloc" "-Wl,--wrap=free")
+        add_test(NAME text_regressions COMMAND text_test)
+        set_tests_properties(text_regressions PROPERTIES TIMEOUT 60)
+        add_executable(socket_test tests/socket_test.c)
+        target_link_libraries(socket_test PRIVATE ForgeStd::stdlib)
+        target_compile_options(socket_test PRIVATE -UNDEBUG)
+        target_link_options(socket_test PRIVATE "-Wl,--wrap=fr_sock_close" "-Wl,--wrap=realloc")
+        add_test(NAME socket_regressions COMMAND socket_test)
+        set_tests_properties(socket_regressions PROPERTIES TIMEOUT 60)
         add_executable(thread_affinity_test tests/thread_affinity_test.c)
         target_link_libraries(thread_affinity_test PRIVATE ForgeStd::stdlib)
         target_compile_options(thread_affinity_test PRIVATE -UNDEBUG)
@@ -224,6 +250,24 @@ if(BUILD_TESTING)
             "-Wl,--wrap=fr_sock_set_nonblocking")
         add_test(NAME http_startup_regressions COMMAND http_startup_test)
         set_tests_properties(http_startup_regressions PROPERTIES TIMEOUT 30)
+        add_executable(http_ready_test tests/http_ready_test.c)
+        target_link_libraries(http_ready_test PRIVATE ForgeStd::stdlib)
+        target_compile_options(http_ready_test PRIVATE -UNDEBUG)
+        target_link_options(http_ready_test PRIVATE "-Wl,--wrap=poll" "-Wl,--wrap=__poll_chk"
+            "-Wl,--wrap=fr_coro_ext_complete" "-Wl,--wrap=fr_cond_wait")
+        add_test(NAME http_ready_regressions COMMAND http_ready_test)
+        set_tests_properties(http_ready_regressions PROPERTIES TIMEOUT 60)
+        add_executable(http_serve_test tests/http_serve_test.c)
+        target_link_libraries(http_serve_test PRIVATE ForgeStd::stdlib)
+        target_compile_options(http_serve_test PRIVATE -UNDEBUG)
+        target_link_options(http_serve_test PRIVATE "-Wl,--wrap=fr_tcp_listen")
+        if(FORGE_ENABLE_TLS AND OpenSSL_FOUND)
+            target_compile_definitions(http_serve_test PRIVATE FORGE_HAS_TLS=1)
+            target_link_options(http_serve_test PRIVATE
+                "-Wl,--wrap=SSL_CTX_new" "-Wl,--wrap=SSL_CTX_up_ref" "-Wl,--wrap=SSL_CTX_free")
+        endif()
+        add_test(NAME http_serve_regressions COMMAND http_serve_test)
+        set_tests_properties(http_serve_regressions PROPERTIES TIMEOUT 120)
     endif()
     # Exercise the retained external ABI with the same behavioral contracts.
     add_executable(string_abi_test tests/string_test.c)
@@ -238,7 +282,7 @@ if(BUILD_TESTING)
     set_tests_properties(string_abi_regressions PROPERTIES TIMEOUT 30)
 endif()
 
-foreach(name IN ITEMS fuzz_json fuzz_http_request fuzz_http_client_prepare)
+foreach(name IN ITEMS fuzz_json fuzz_http_request fuzz_http_client_prepare fuzz_http_client_response)
     if(FORGE_FUZZ)
         add_executable(${name} tests/fuzz/${name}.c)
         target_link_options(${name} PRIVATE -fsanitize=fuzzer,address,undefined)

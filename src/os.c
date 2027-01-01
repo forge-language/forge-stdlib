@@ -4,7 +4,10 @@
 #endif
 #include "forge/os.h"
 #include "forge/arena.h"
+#include "forge_runtime.h"
 #include "os_internal.h"
+#include "text_buffer.h"
+#include "error_util.h"
 #include <errno.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -297,6 +300,57 @@ int64_t fr_os_command_capture(int64_t handle, char *out, size_t cap) {
     return command_run_pinned(handle, out, cap);
 }
 
+int fr_os_try_command_run(int64_t handle, int64_t *out, int64_t *err_code, const char **err_msg) {
+    os_command_t *command = fr_handle_pin(handle, FR_HANDLE_COMMAND);
+    if (!command) { fr_set_err(err_code, err_msg, EINVAL, "invalid command handle"); return 0; }
+#ifdef _WIN32
+    wchar_t *line = command_line(command);
+    if (!line) {
+        fr_handle_unpin(handle);
+        fr_set_err(err_code, err_msg, ENOMEM, "invalid command line");
+        return 0;
+    }
+    STARTUPINFOW startup = {0};
+    PROCESS_INFORMATION process = {0};
+    startup.cb = sizeof(startup);
+    BOOL ok = CreateProcessW(NULL, line, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &process);
+    DWORD error = ok ? 0 : GetLastError();
+    free(line);
+    if (!ok) {
+        fr_handle_unpin(handle);
+        fr_set_err(err_code, err_msg, (int64_t)error, NULL);
+        return 0;
+    }
+    CloseHandle(process.hThread);
+    DWORD code = 0;
+    if (WaitForSingleObject(process.hProcess, INFINITE) != WAIT_OBJECT_0 ||
+        !GetExitCodeProcess(process.hProcess, &code)) {
+        DWORD werr = GetLastError();
+        CloseHandle(process.hProcess);
+        fr_handle_unpin(handle);
+        fr_set_err(err_code, err_msg, (int64_t)werr, NULL);
+        return 0;
+    }
+    CloseHandle(process.hProcess);
+    fr_handle_unpin(handle);
+    if (out) *out = (int64_t)code;
+    return 1;
+#else
+    pid_t child;
+    int rc = spawn_no_shell(&child, command->argv, NULL);
+    fr_handle_unpin(handle);
+    if (rc != 0) { fr_set_err(err_code, err_msg, rc, NULL); return 0; }
+    int status;
+    pid_t waited;
+    do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+    if (waited < 0) { fr_set_err(err_code, err_msg, errno ? errno : EIO, NULL); return 0; }
+    int64_t code = WIFEXITED(status) ? WEXITSTATUS(status)
+                 : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 126;
+    if (out) *out = code;
+    return 1;
+#endif
+}
+
 char *fr_os_temp_file(void) {
 #ifdef _WIN32
     wchar_t directory[MAX_PATH], path[MAX_PATH];
@@ -418,3 +472,74 @@ const char *fr_os_argv(int64_t index) {
     if (index < 0 || index >= g_argc || !g_argv) return "";
     return g_argv[index] ? g_argv[index] : "";
 }
+
+#ifdef FR_HAS_CORO_SUSPEND
+typedef struct {
+    int64_t handle;
+    int ok;
+    int64_t out;
+    int64_t err_code;
+    char *err_msg;
+} os_cmd_offload_t;
+
+static void os_cmd_offload_free(void *arg) {
+    os_cmd_offload_t *ctx = (os_cmd_offload_t *)arg;
+    if (!ctx) return;
+    free(ctx->err_msg);
+    free(ctx);
+}
+
+static void os_cmd_offload_run(void *arg) {
+    os_cmd_offload_t *ctx = (os_cmd_offload_t *)arg;
+    const char *msg = NULL;
+    ctx->ok = fr_os_try_command_run(ctx->handle, &ctx->out, &ctx->err_code, &msg);
+    if (!ctx->ok && msg) {
+        size_t n = strlen(msg) + 1;
+        ctx->err_msg = (char *)malloc(n);
+        if (ctx->err_msg) memcpy(ctx->err_msg, msg, n);
+    }
+}
+
+int fr_os_try_command_run_coro(struct fr_coro *coro, int64_t handle, int64_t *out,
+                               int64_t *err_code, const char **err_msg, int *ok) {
+    void *done = NULL;
+    int pending = 0;
+    if (fr_coro_offload_poll(coro, &done, &pending)) {
+        os_cmd_offload_t *ctx = (os_cmd_offload_t *)done;
+        if (ctx->ok) {
+            if (out) *out = ctx->out;
+            if (ok) *ok = 1;
+        } else {
+            const char *m = ctx->err_msg ? text_copy(ctx->err_msg) : NULL;
+            fr_set_err(err_code, err_msg, ctx->err_code ? ctx->err_code : ENOMEM,
+                       m ? m : (ctx->err_msg ? "out of memory" : "system error"));
+            if (ok) *ok = 0;
+        }
+        os_cmd_offload_free(ctx);
+        return 1;
+    }
+    if (pending) return 0;
+    int r = fr_coro_offload_reserve(coro);
+    if (r == 0) return 0;
+    if (r < 0) {
+        fr_set_err(err_code, err_msg, ECANCELED, "scheduler stopping");
+        if (ok) *ok = 0;
+        return 1;
+    }
+    os_cmd_offload_t *ctx = (os_cmd_offload_t *)calloc(1, sizeof(*ctx));
+    if (!ctx) {
+        fr_coro_offload_cancel_reserve(coro);
+        fr_set_err(err_code, err_msg, ENOMEM, "out of memory");
+        if (ok) *ok = 0;
+        return 1;
+    }
+    ctx->handle = handle;
+    if (fr_coro_offload_submit(coro, os_cmd_offload_run, ctx, os_cmd_offload_free) != 0) {
+        os_cmd_offload_free(ctx);
+        fr_set_err(err_code, err_msg, ECANCELED, "scheduler stopping");
+        if (ok) *ok = 0;
+        return 1;
+    }
+    return 0;
+}
+#endif

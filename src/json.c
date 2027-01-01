@@ -1,9 +1,12 @@
 #include "forge/json.h"
 #include "forge/arena.h"
+#include "forge/string.h"
+#include "error_util.h"
 #include "text_buffer.h"
-#include <stdio.h>
 #include <errno.h>
+#include <stdarg.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -429,4 +432,258 @@ const char *fr_json_array_item(const char *json_array, int64_t index) {
         break;
     }
     return "";
+}
+
+/* ---- checked access ----
+ * Unlike the getters above, everything below reads the whole document by the
+ * JSON grammar first, so an answer never comes from malformed text. */
+
+static int json_fail(int64_t *err_code, const char **err_msg, int code, const char *format, ...) {
+    char message[96];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(message, sizeof(message), format, args);
+    va_end(args);
+    const char *copy = fr_arena_strdup(fr_arena_tls(), message);
+    if (!copy) code = FR_JSON_NO_MEMORY;
+    fr_set_err(err_code, err_msg, code, copy ? copy : "out of memory");
+    return 0;
+}
+
+/* json_next returns the brackets as themselves and these for everything else. */
+enum { JSON_END = 0, JSON_NAME = 'k', JSON_TEXT = '"', JSON_INT = 'i', JSON_FLOAT = 'd',
+       JSON_TRUE = 't', JSON_FALSE = 'f', JSON_NULL = 'n', JSON_MALFORMED = -1, JSON_TOO_DEEP = -2 };
+
+typedef struct {
+    const char *text, *start, *p; /* The last token is [start, p), or start is where it failed. */
+    enum { JSON_STARTED, JSON_OPENED, JSON_NAMED, JSON_ENDED } state; /* What came before p. */
+    int depth;
+    char open[FR_JSON_MAX_DEPTH];
+} JsonScan;
+
+static void json_scan(JsonScan *s, const char *json) {
+    s->text = s->start = s->p = json ? json : "";
+    s->state = JSON_STARTED;
+    s->depth = 0;
+}
+
+static const char *json_space(const char *p) { return p + strspn(p, " \t\n\r"); }
+static bool json_digit(char c) { return c >= '0' && c <= '9'; }
+static const char *json_digits(const char *p) {
+    while (json_digit(*p)) p++;
+    return p;
+}
+
+/* The end of the string whose opening quote is at p, or NULL. The terminating
+ * NUL fails every test here, so no read passes it. */
+static const char *json_strict_string(const char *p) {
+    for (p++; *p != '"';) {
+        int valid;
+        if ((unsigned char)*p < 0x20) return NULL;
+        if (*p != '\\') {
+            p += text_character(p, &valid);
+            if (!valid) return NULL;
+        } else if (*++p == 'u') {
+            if (strspn(p + 1, "0123456789abcdefABCDEF") < 4) return NULL;
+            p += 5;
+        } else {
+            if (!*p || !strchr("\"\\/bfnrt", *p)) return NULL;
+            p++;
+        }
+    }
+    return p + 1;
+}
+
+/* Reads a word or number at s->p. */
+static int json_scalar(JsonScan *s) {
+    static const char *const words[] = {"true", "false", "null"};
+    for (size_t i = 0; i < sizeof(words) / sizeof(*words); i++) {
+        size_t length = strlen(words[i]);
+        if (strncmp(s->p, words[i], length) != 0) continue;
+        s->p += length;
+        return *words[i];
+    }
+    const char *p = s->p + (*s->p == '-');
+    if (!json_digit(*p)) return JSON_MALFORMED;
+    int kind = JSON_INT;
+    p = *p == '0' ? p + 1 : json_digits(p);
+    if (*p == '.' && json_digit(p[1])) {
+        kind = JSON_FLOAT;
+        p = json_digits(p + 1);
+    }
+    if (*p == 'e' || *p == 'E') {
+        const char *power = p + 1;
+        if (*power == '-' || *power == '+') power++;
+        if (json_digit(*power)) {
+            kind = JSON_FLOAT;
+            p = json_digits(power);
+        }
+    }
+    s->p = p;
+    return kind;
+}
+
+static int json_next(JsonScan *s) {
+    s->start = s->p = json_space(s->p);
+    /* Both closing brackets follow their opening ones by two in ASCII. */
+    char close = s->depth ? (char)(s->open[s->depth - 1] + 2) : '\0';
+    if ((s->state == JSON_OPENED || s->state == JSON_ENDED) && *s->p == close) {
+        if (!close) return JSON_END;
+        s->p++;
+        s->depth--;
+        s->state = JSON_ENDED;
+        return close;
+    }
+    if (s->state == JSON_ENDED) {
+        if (!close || *s->p != ',') return JSON_MALFORMED;
+        s->start = s->p = json_space(s->p + 1);
+    } else if (s->state == JSON_NAMED) {
+        if (*s->p != ':') return JSON_MALFORMED;
+        s->start = s->p = json_space(s->p + 1);
+    }
+    bool name = close == '}' && s->state != JSON_NAMED;
+    char c = *s->p;
+    if (c == '"') {
+        const char *end = json_strict_string(s->p);
+        if (!end) return JSON_MALFORMED;
+        s->p = end;
+        s->state = name ? JSON_NAMED : JSON_ENDED;
+        return name ? JSON_NAME : JSON_TEXT;
+    }
+    if (name) return JSON_MALFORMED;
+    if (c == '{' || c == '[') {
+        if (s->depth == FR_JSON_MAX_DEPTH) return JSON_TOO_DEEP;
+        s->open[s->depth++] = c;
+        s->p++;
+        s->state = JSON_OPENED;
+        return c;
+    }
+    s->state = JSON_ENDED;
+    return json_scalar(s);
+}
+
+static int json_scan_failed(const JsonScan *s, int kind, int64_t *err_code, const char **err_msg) {
+    if (kind == JSON_TOO_DEEP)
+        return json_fail(err_code, err_msg, FR_JSON_OUT_OF_RANGE, "JSON nested deeper than %d levels", FR_JSON_MAX_DEPTH);
+    return json_fail(err_code, err_msg, FR_JSON_MALFORMED, "malformed JSON at byte %zu", (size_t)(s->start - s->text));
+}
+
+/* Finds the first member called key and checks that its token is one of kinds. */
+static int json_try_member(const char *json, const char *key, const char *kinds, const char *what,
+                           const char **start, const char **end, int64_t *err_code, const char **err_msg) {
+    JsonScan s;
+    json_scan(&s, json);
+    if (!key) key = "";
+    size_t length = strlen(key);
+    int root = 0, found = 0, kind;
+    bool next = false;
+    while ((kind = json_next(&s)) > 0) {
+        if (!root) root = kind;
+        if (next) {
+            found = kind;
+            *start = s.start;
+            *end = s.p;
+            next = false;
+        } else if (kind == JSON_NAME && s.depth == 1 && !found) {
+            const char *name = s.start + 1;
+            size_t size = (size_t)(s.p - name) - 1;
+            if (memchr(name, '\\', size)) {
+                name = json_decode_string(s.start, s.p);
+                if (!name && errno == ENOMEM)
+                    return json_fail(err_code, err_msg, FR_JSON_NO_MEMORY, "out of memory");
+                /* No key can equal a name that text cannot hold. */
+                next = name && strcmp(name, key) == 0;
+            } else {
+                next = size == length && memcmp(name, key, size) == 0;
+            }
+        }
+    }
+    if (kind < 0) return json_scan_failed(&s, kind, err_code, err_msg);
+    if (root != '{') return json_fail(err_code, err_msg, FR_JSON_WRONG_TYPE, "JSON document is not an object");
+    if (!found) return json_fail(err_code, err_msg, FR_JSON_MISSING, "JSON member is missing");
+    if (!strchr(kinds, found)) return json_fail(err_code, err_msg, FR_JSON_WRONG_TYPE, "JSON member is not %s", what);
+    return 1;
+}
+
+static int json_unfit(const char *what, int64_t *err_code, const char **err_msg) {
+    if (errno == ENOMEM) return json_fail(err_code, err_msg, FR_JSON_NO_MEMORY, "out of memory");
+    return json_fail(err_code, err_msg, FR_JSON_OUT_OF_RANGE, "JSON member does not fit in %s", what);
+}
+
+int fr_json_try_get_string(const char *json, const char *key, const char **out, int64_t *err_code, const char **err_msg) {
+    const char *start, *end, *what = "a string";
+    if (!json_try_member(json, key, "\"", what, &start, &end, err_code, err_msg)) return 0;
+    const char *value = json_decode_string(start, end);
+    if (!value) return json_unfit(what, err_code, err_msg);
+    *out = value;
+    return 1;
+}
+
+int fr_json_try_get_int(const char *json, const char *key, int64_t *out, int64_t *err_code, const char **err_msg) {
+    const char *start, *end, *what = "an int";
+    if (!json_try_member(json, key, "i", what, &start, &end, err_code, err_msg)) return 0;
+    errno = 0;
+    const char *number = json_copy_value(start, end);
+    return fr_str_to_int(number, out) || json_unfit(what, err_code, err_msg);
+}
+
+int fr_json_try_get_float(const char *json, const char *key, double *out, int64_t *err_code, const char **err_msg) {
+    const char *start, *end, *what = "a float";
+    if (!json_try_member(json, key, "id", what, &start, &end, err_code, err_msg)) return 0;
+    errno = 0;
+    const char *number = json_copy_value(start, end);
+    return fr_str_to_float(number, out) || json_unfit(what, err_code, err_msg);
+}
+
+int fr_json_try_get_bool(const char *json, const char *key, int *out, int64_t *err_code, const char **err_msg) {
+    const char *start, *end;
+    if (!json_try_member(json, key, "tf", "a bool", &start, &end, err_code, err_msg)) return 0;
+    *out = *start == 't';
+    return 1;
+}
+
+int64_t fr_json_tokens(const char *json, const char ***out, int64_t *err_code, const char **err_msg) {
+    static const char kinds[][2] = {"{", "}", "[", "]", "\"", "i", "d", "t", "f", "n"};
+    JsonScan s;
+    int kind;
+    size_t count = 0, used = 0;
+    json_scan(&s, json);
+    while ((kind = json_next(&s)) > 0) count += strchr("k\"id", kind) ? 2 : 1;
+    if (kind < 0) return json_scan_failed(&s, kind, err_code, err_msg) - 1;
+    const char **items = count > SIZE_MAX / sizeof(*items) ? NULL :
+        fr_arena_alloc(fr_arena_tls(), count * sizeof(*items), 0);
+    if (!items) return json_fail(err_code, err_msg, FR_JSON_NO_MEMORY, "out of memory") - 1;
+    json_scan(&s, json);
+    while ((kind = json_next(&s)) > 0) {
+        const char *value = NULL;
+        errno = 0;
+        if (kind == JSON_NAME) kind = JSON_TEXT;
+        if (kind == JSON_TEXT) value = json_decode_string(s.start, s.p);
+        else if (kind == JSON_INT || kind == JSON_FLOAT) value = json_copy_value(s.start, s.p);
+        if (errno == ENOMEM) return json_fail(err_code, err_msg, FR_JSON_NO_MEMORY, "out of memory") - 1;
+        if (kind == JSON_TEXT && !value)
+            return json_fail(err_code, err_msg, FR_JSON_OUT_OF_RANGE, "unsupported character in JSON text at byte %zu",
+                             (size_t)(s.start - s.text)) - 1;
+        size_t i = 0;
+        while (*kinds[i] != kind) i++;
+        items[used++] = kinds[i];
+        if (value) items[used++] = value;
+    }
+    *out = items;
+    return (int64_t)count;
+}
+
+int fr_json_quote(const char *text, const char **out, int64_t *err_code, const char **err_msg) {
+    int valid = 1;
+    if (!text) text = "";
+    for (const char *p = text; *p && valid; p += text_character(p, &valid)) {}
+    if (!valid) return json_fail(err_code, err_msg, FR_JSON_OUT_OF_RANGE, "text is not valid UTF-8");
+    size_t raw, size = json_escape_size(text, &raw), total;
+    char *quoted = text_size(size, 2, &total) ? fr_arena_alloc(fr_arena_tls(), total, 1) : NULL;
+    if (!quoted) return json_fail(err_code, err_msg, FR_JSON_NO_MEMORY, "out of memory");
+    quoted[0] = '"';
+    json_escape_write(text, raw, size, quoted + 1);
+    memcpy(quoted + 1 + size, "\"", 2);
+    *out = quoted;
+    return 1;
 }

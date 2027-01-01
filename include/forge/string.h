@@ -18,6 +18,34 @@ int64_t fr_str_char_at(const char *s, int64_t i);
 char *fr_str_append(const char *s, int64_t ch);
 char *fr_str_append_str(const char *s, const char *t);
 char *fr_str_from_int(int64_t n);
+
+/* Numbers. Text is an optional sign and decimal digits; a float may also have
+ * one '.' and an exponent. Anything else, surrounding space included, and
+ * values that do not fit return 0 and leave *out alone; success returns 1.
+ * A float too close to zero reads as zero. */
+int fr_str_to_int(const char *s, int64_t *out);
+int fr_str_to_float(const char *s, double *out);
+/* The shortest text that reads back as the same value, spelled as JavaScript
+ * does (1e+21, 1e-7), plus -0, NaN, Infinity and -Infinity. */
+char *fr_str_from_float(double value);
+
+/* Text. NULL reads as empty. Offsets are bytes; case changes ASCII only. An
+ * empty separator or `from` matches nowhere. Lists and strings are placed in
+ * the current arena; a failed allocation gives -1 or NULL. */
+int64_t fr_str_split(const char *s, const char *separator, const char ***out);
+char *fr_str_join(const char *const *parts, int64_t count, const char *separator);
+char *fr_str_replace(const char *s, const char *from, const char *to);
+int64_t fr_str_find(const char *s, const char *part);
+int fr_str_starts_with(const char *s, const char *prefix);
+int fr_str_ends_with(const char *s, const char *suffix);
+char *fr_str_upper(const char *s);
+char *fr_str_lower(const char *s);
+
+/* Unicode code points. Each maximal invalid UTF-8 sequence is one character:
+ * fr_chars gives U+FFFD for it, fr_char_at returns 0, as for a bad index. */
+int64_t fr_char_count(const char *s);
+int fr_char_at(const char *s, int64_t index, const char **out);
+int64_t fr_chars(const char *s, const char ***out);
 void fr_str_arena_reset(void);
 /* Opaque handles in the current coroutine arena, otherwise the thread arena:
  * valid only until fr_str_arena_reset(). Views

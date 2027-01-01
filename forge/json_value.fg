@@ -1,0 +1,123 @@
+// JSON documents as Forge values, for example
+//   match json_value.json_parse("[1, null]") {
+//       Result.Ok(value) => { ... }
+//       Result.Err(e) => { println(e.message); }
+//   }
+// Errors use the codes of json_try_get_string and the others in the json module.
+
+import json;
+import strings;
+
+// An Int was written without fraction or exponent. An Object keeps its members in
+// order, repeated names included.
+enum Json {
+    Null;
+    Bool(bool);
+    Int(int);
+    Float(float);
+    Text(string);
+    Array([Json]);
+    Object([JsonMember]);
+}
+
+struct JsonMember { name: string; value: Json; }
+
+fn out_of_range(message: string): Error { return Error { code: 4, message: message }; }
+
+fn json_parse(text: string): Result<Json, Error> {
+    let tokens = json_tokens(text)?;
+    return read(tokens, [0]);
+}
+
+// Reads the value whose first token is tokens[next[0]] and moves next past it.
+fn read(tokens: [string], next: [int]): Result<Json, Error> {
+    let kind = tokens[next[0]];
+    next[0] = next[0] + 1;
+    match kind {
+        "[" => {
+            let items: [Json] = [];
+            while (tokens[next[0]] != "]") { push(items, read(tokens, next)?); }
+            next[0] = next[0] + 1;
+            return Result.Ok(Json.Array(items));
+        }
+        "{" => {
+            let members: [JsonMember] = [];
+            while (tokens[next[0]] != "}") {
+                let name = tokens[next[0] + 1];
+                next[0] = next[0] + 2;
+                push(members, JsonMember { name: name, value: read(tokens, next)? });
+            }
+            next[0] = next[0] + 1;
+            return Result.Ok(Json.Object(members));
+        }
+        "t" => { return Result.Ok(Json.Bool(true)); }
+        "f" => { return Result.Ok(Json.Bool(false)); }
+        "n" => { return Result.Ok(Json.Null); }
+        _ => {}
+    }
+    let text = tokens[next[0]];
+    next[0] = next[0] + 1;
+    if (kind == "i") {
+        match str_to_int(text) {
+            Option.Some(n) => { return Result.Ok(Json.Int(n)); }
+            Option.None => { return Result.Err(out_of_range("JSON number does not fit in an int")); }
+        }
+    }
+    if (kind == "d") {
+        match str_to_float(text) {
+            Option.Some(x) => { return Result.Ok(Json.Float(x)); }
+            Option.None => { return Result.Err(out_of_range("JSON number does not fit in a float")); }
+        }
+    }
+    return Result.Ok(Json.Text(text));
+}
+
+// The value as compact JSON. A Float keeps a fraction or exponent, so that parsing
+// the text gives a Float again. NaN, infinities, text that is not UTF-8 and nesting
+// deeper than 512 levels, which an array that contains itself has, are errors.
+fn json_text(value: Json): Result<string, Error> {
+    let parts: [string] = [];
+    let _ = write(parts, value, 0)?;
+    return Result.Ok(str_join(parts, ""));
+}
+
+fn write(parts: [string], value: Json, depth: int): Result<bool, Error> {
+    match value {
+        Json.Null => { push(parts, "null"); }
+        Json.Bool(b) => { push(parts, if (b) { "true" } else { "false" }); }
+        Json.Int(n) => { push(parts, str_from_int(n)); }
+        Json.Float(x) => {
+            if (x - x != 0.0) { return Result.Err(out_of_range("JSON has no NaN or Infinity")); }
+            let text = str_from_float(x);
+            push(parts, text);
+            if (str_find(text, ".") < 0 && str_find(text, "e") < 0) { push(parts, ".0"); }
+        }
+        Json.Text(s) => { push(parts, json_quote(s)?); }
+        Json.Array(items) => {
+            let _ = deeper(depth)?;
+            push(parts, "[");
+            for i in 0..len(items) {
+                if (i > 0) { push(parts, ","); }
+                let _ = write(parts, items[i], depth + 1)?;
+            }
+            push(parts, "]");
+        }
+        Json.Object(members) => {
+            let _ = deeper(depth)?;
+            push(parts, "{");
+            for i in 0..len(members) {
+                if (i > 0) { push(parts, ","); }
+                push(parts, json_quote(members[i].name)?);
+                push(parts, ":");
+                let _ = write(parts, members[i].value, depth + 1)?;
+            }
+            push(parts, "}");
+        }
+    }
+    return Result.Ok(true);
+}
+
+fn deeper(depth: int): Result<bool, Error> {
+    if (depth >= 512) { return Result.Err(out_of_range("JSON nested deeper than 512 levels")); }
+    return Result.Ok(true);
+}

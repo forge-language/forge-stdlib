@@ -29,4 +29,6 @@ int64_t fr_io_stdin_fd(void);
 int64_t fr_io_stdout_fd(void);
 int64_t fr_io_stderr_fd(void);
 
+int fr_io_try_read_line(const char **out, int64_t *err_code, const char **err_msg);
+
 #endif

@@ -13,5 +13,9 @@ void fr_lsp_write_message(const char *body);
  * Header bound 8 KiB, body bound 1 MiB. Do not mix with lsp_read. */
 int64_t fr_lsp_poll(int64_t timeout_ms);
 const char *fr_lsp_message(void);
+/* Current-arena copies of fr_lsp_read_message and fr_lsp_message; NULL on
+ * allocation failure. */
+char *fr_lsp_read_message_text(void);
+char *fr_lsp_message_text(void);
 
 #endif

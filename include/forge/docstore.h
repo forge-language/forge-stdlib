@@ -9,6 +9,8 @@ int64_t fr_doc_set(const char *uri, const char *text);
 /* The returned text is borrowed until this key is replaced or removed.
    Missing keys return an empty string. */
 const char *fr_doc_get(const char *uri);
+/* Current-arena copy of fr_doc_get; NULL on allocation failure. */
+char *fr_doc_get_text(const char *uri);
 int64_t fr_doc_remove(const char *uri);
 
 #endif

@@ -1,5 +1,6 @@
 #include "forge/fs.h"
 #include "forge/os.h"
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,6 +11,7 @@
 #define TEST_PATH_SEPARATOR '\\'
 #define remove_dir _rmdir
 #else
+#include <sys/stat.h>
 #include <unistd.h>
 #define TEST_PATH_SEPARATOR '/'
 #define remove_dir rmdir
@@ -114,6 +116,34 @@ int main(void) {
 #endif
     CHECK(!fr_fs_list_dir(NULL));
     check_dir_listing_contract();
+
+    const char *text = NULL;
+    const char *msg = NULL;
+    int64_t code = 0, out = 0;
+    CHECK(!fr_fs_try_read(path, &text, &code, &msg) && code == ENOENT && msg && *msg);
+    CHECK(fr_fs_try_write(path, "", &out, &code, &msg) && out == 0);
+    CHECK(fr_fs_try_read(path, &text, &code, &msg) && text && text[0] == '\0');
+    CHECK(fr_fs_try_append(path, "abc", &out, &code, &msg) && out == 3);
+    CHECK(fr_fs_try_read(path, &text, &code, &msg) && text && strcmp(text, "abc") == 0);
+    CHECK(fr_fs_try_copy(path, copy, &out, &code, &msg) && out == 3);
+    CHECK(fr_fs_try_remove(copy, &out, &code, &msg) && out == 1);
+    CHECK(fr_fs_try_rename(path, copy, &out, &code, &msg) && out == 1);
+#if !defined(_WIN32)
+    if (geteuid() != 0) {
+        CHECK(chmod(copy, 0) == 0);
+        CHECK(!fr_fs_try_read(copy, &text, &code, &msg) && code == EACCES && msg && *msg);
+        CHECK(chmod(copy, 0600) == 0);
+    }
+#endif
+    CHECK(fr_fs_try_remove(copy, &out, &code, &msg) && out == 1);
+    CHECK(!fr_fs_try_remove(copy, &out, &code, &msg) && code == ENOENT);
+    CHECK(fr_fs_try_mkdir(path, &out, &code, &msg) && out == 1);
+    CHECK(fr_fs_try_list_dir(path, &text, &code, &msg) && text && text[0] == '\0');
+    CHECK(remove_dir(path) == 0);
+#ifdef __linux__
+    CHECK(!fr_fs_try_write("/dev/full", "buffered", &out, &code, &msg) && code == ENOSPC);
+    CHECK(!fr_fs_try_append("/dev/full", "buffered", &out, &code, &msg) && code == ENOSPC);
+#endif
     puts("filesystem tests passed");
     return 0;
 }

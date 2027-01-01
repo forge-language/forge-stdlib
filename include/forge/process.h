@@ -18,6 +18,8 @@ int64_t fr_proc_run_forge(const char *forge, const char *file, const char *flag,
 /* Output of the calling thread's last fr_proc_run, fr_proc_run_cmd or
  * fr_proc_run_forge; valid until that thread's next such call. */
 const char *fr_proc_output(void);
+/* Current-arena copy of fr_proc_output; NULL on allocation failure. */
+char *fr_proc_output_text(void);
 
 /* Single-thread/event-loop API; calls are not synchronized.
  * POSIX asynchronous children: 4 live handles, 1 MiB per output stream.
@@ -41,6 +43,9 @@ int64_t fr_proc_signal(int64_t);
 int64_t fr_proc_error_kind(int64_t);
 const char *fr_proc_stdout(int64_t);
 const char *fr_proc_stderr(int64_t);
+/* Current-arena copies; NULL on allocation failure. */
+char *fr_proc_stdout_text(int64_t);
+char *fr_proc_stderr_text(int64_t);
 int64_t fr_proc_release(int64_t);
 
 #endif

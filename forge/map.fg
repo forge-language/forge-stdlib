@@ -1,0 +1,118 @@
+// A map from strings to values of one type, for example
+//   let ages: StrMap<int> = map.map_new();
+//   map.map_set(ages, "Ada", 36);
+// All state is in arrays, so copies of a map share their contents, and an arena
+// reset ends the map like any array.
+
+// Entry i is names[i], values[i] and hashes[i]. A slot holds an entry's index
+// plus one, or 0. The number of slots is 0 or a power of two, at most half used.
+struct StrMap<T> {
+    names: [string];
+    values: [T];
+    hashes: [int];
+    slots: [int];
+}
+
+fn map_new<T>(): StrMap<T> {
+    return StrMap { names: [], values: [], hashes: [], slots: [] };
+}
+
+// ponytail: unseeded FNV-1a, so chosen keys can collide and make calls linear;
+// add a per-process seed if maps take keys from untrusted peers.
+fn hash_of(key: string): int {
+    let hash = -3750763034362895579;
+    let i = 0;
+    let byte = key[0];
+    while (byte >= 0) {
+        hash = (hash ^ byte) * 1099511628211;
+        i = i + 1;
+        byte = key[i];
+    }
+    return hash;
+}
+
+// The slot of key, or the empty slot that ends its probe sequence.
+fn slot_of<T>(m: StrMap<T>, key: string, hash: int): int {
+    let mask = len(m.slots) - 1;
+    let at = hash & mask;
+    while (m.slots[at] != 0) {
+        let entry = m.slots[at] - 1;
+        if (m.hashes[entry] == hash && m.names[entry] == key) { return at; }
+        at = (at + 1) & mask;
+    }
+    return at;
+}
+
+fn grow<T>(m: StrMap<T>) {
+    let size = if (len(m.slots) == 0) { 8 } else { len(m.slots) * 2 };
+    for i in 0..len(m.slots) { m.slots[i] = 0; }
+    while (len(m.slots) < size) { push(m.slots, 0); }
+    for entry in 0..len(m.names) {
+        let at = m.hashes[entry] & (size - 1);
+        while (m.slots[at] != 0) { at = (at + 1) & (size - 1); }
+        m.slots[at] = entry + 1;
+    }
+}
+
+fn map_set<T>(m: StrMap<T>, key: string, value: T) {
+    if (len(m.names) * 2 >= len(m.slots)) { grow(m); }
+    let hash = hash_of(key);
+    let at = slot_of(m, key, hash);
+    if (m.slots[at] != 0) {
+        m.values[m.slots[at] - 1] = value;
+        return;
+    }
+    push(m.names, key);
+    push(m.values, value);
+    push(m.hashes, hash);
+    m.slots[at] = len(m.names);
+}
+
+fn map_get<T>(m: StrMap<T>, key: string): Option<T> {
+    if (len(m.names) == 0) { return Option.None; }
+    let entry = m.slots[slot_of(m, key, hash_of(key))];
+    if (entry == 0) { return Option.None; }
+    return Option.Some(m.values[entry - 1]);
+}
+
+// Whether key was present. The last entry takes the place of the removed one.
+fn map_remove<T>(m: StrMap<T>, key: string): bool {
+    if (len(m.names) == 0) { return false; }
+    let mask = len(m.slots) - 1;
+    let hole = slot_of(m, key, hash_of(key));
+    let entry = m.slots[hole] - 1;
+    if (entry < 0) { return false; }
+
+    // Close the gap, or probes for the keys behind it would stop early.
+    let next = (hole + 1) & mask;
+    while (m.slots[next] != 0) {
+        let home = m.hashes[m.slots[next] - 1] & mask;
+        if (((next - home) & mask) >= ((next - hole) & mask)) {
+            m.slots[hole] = m.slots[next];
+            hole = next;
+        }
+        next = (next + 1) & mask;
+    }
+    m.slots[hole] = 0;
+
+    let last = len(m.names) - 1;
+    if (entry != last) {
+        let at = m.hashes[last] & mask;
+        while (m.slots[at] != last + 1) { at = (at + 1) & mask; }
+        m.slots[at] = entry + 1;
+        m.names[entry] = m.names[last];
+        m.values[entry] = m.values[last];
+        m.hashes[entry] = m.hashes[last];
+    }
+    let _ = pop(m.names);
+    let _ = pop(m.values);
+    let _ = pop(m.hashes);
+    return true;
+}
+
+// A new array, in insertion order as long as nothing was removed.
+fn map_keys<T>(m: StrMap<T>): [string] {
+    let keys: [string] = [];
+    for name in m.names { push(keys, name); }
+    return keys;
+}

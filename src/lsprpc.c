@@ -1,4 +1,5 @@
 #include "forge/lsprpc.h"
+#include "text_buffer.h"
 #include <stdio.h>
 #include <string.h>
 #if defined(_WIN32)
@@ -227,3 +228,6 @@ const char *fr_lsp_message(void) { return message; }
 int64_t fr_lsp_poll(int64_t timeout_ms) { (void)timeout_ms; return -3; }
 const char *fr_lsp_message(void) { return ""; }
 #endif
+
+char *fr_lsp_read_message_text(void) { return text_copy(fr_lsp_read_message()); }
+char *fr_lsp_message_text(void) { return text_copy(fr_lsp_message()); }

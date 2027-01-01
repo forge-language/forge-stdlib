@@ -12,8 +12,15 @@
 #define THREAD_MAX_HANDLES 256
 #include "forge/handle.h"
 
+typedef struct {
+    fr_threading_fn1_t fn;
+    int64_t arg;
+    int64_t result;
+} thread_arg1_t;
+
 static struct {
     fr_thread_t *thread;
+    thread_arg1_t *state;
     int64_t token;
 } g_threads[THREAD_MAX_HANDLES];
 #if !defined(_WIN32) && !defined(FORGE_OS_LINUX)
@@ -94,11 +101,6 @@ void fr_threading_mutex_destroy(int64_t handle) {
 }
 
 typedef struct {
-    fr_threading_fn1_t fn;
-    int64_t arg;
-} thread_arg1_t;
-
-typedef struct {
     fr_threading_fn2_t fn;
     int64_t id;
     int64_t total;
@@ -106,10 +108,16 @@ typedef struct {
 
 static void *spawn_trampoline(void *p) {
     thread_arg1_t *a = (thread_arg1_t *)p;
+    a->result = a->fn(a->arg);
+    return NULL;
+}
+
+static void *detached_trampoline(void *p) {
+    thread_arg1_t *a = (thread_arg1_t *)p;
     fr_threading_fn1_t fn = a->fn;
     int64_t arg = a->arg;
     free(a);
-    fn(arg);
+    (void)fn(arg);
     return NULL;
 }
 
@@ -132,29 +140,36 @@ static int64_t start_tracked_thread(thread_arg1_t *ctx) {
         if (g_threads[i].token) continue;
         int64_t h = fr_handle_new(FR_HANDLE_THREAD, &g_threads[i], NULL);
         if (!h) break;
-        if (fr_thread_start(&g_threads[i].thread, spawn_trampoline, ctx) == 0)
+        if (fr_thread_start(&g_threads[i].thread, spawn_trampoline, ctx) == 0) {
+            g_threads[i].state = ctx;
             handle = g_threads[i].token = h;
-        else fr_handle_retire_deferred(h);
+        } else {
+            fr_handle_retire_deferred(h);
+        }
         break;
     }
     registry_unlock();
     return handle;
 }
 
-static fr_thread_t *take_thread_slot(int64_t handle) {
+static fr_thread_t *take_thread_slot(int64_t handle, thread_arg1_t **state_out) {
     if (!fr_handle_pin(handle, FR_HANDLE_THREAD)) return NULL;
     fr_thread_t *thread = NULL;
+    thread_arg1_t *state = NULL;
     registry_lock();
     for (int i = 0; i < THREAD_MAX_HANDLES; i++) {
         if (g_threads[i].token != handle) continue;
         thread = g_threads[i].thread;
+        state = g_threads[i].state;
         g_threads[i].token = 0;
         g_threads[i].thread = NULL;
+        g_threads[i].state = NULL;
         fr_handle_retire_deferred(handle);
         break;
     }
     registry_unlock();
     fr_handle_unpin(handle);
+    if (state_out) *state_out = state;
     return thread;
 }
 
@@ -164,14 +179,36 @@ int fr_threading_use_scheduler_pool(void) {
 
 int64_t fr_threading_spawn(fr_threading_fn1_t fn, int64_t arg) {
     if (!fn) return -1;
-    if (fr_sched_pool_available()) return fr_sched_pool_spawn((fr_sched_native_fn1_t)fn, arg);
-    thread_arg1_t *ctx = (thread_arg1_t *)malloc(sizeof(thread_arg1_t));
+    if (fr_sched_pool_available()) {
+#ifdef FR_HAS_CORO_SUSPEND
+        return fr_sched_pool_spawn_handle((fr_sched_native_fn1_t)fn, arg);
+#else
+        return fr_sched_pool_spawn((fr_sched_native_fn1_t)fn, arg);
+#endif
+    }
+    thread_arg1_t *ctx = (thread_arg1_t *)calloc(1, sizeof(thread_arg1_t));
     if (!ctx) return -1;
     ctx->fn = fn;
     ctx->arg = arg;
     int64_t handle = start_tracked_thread(ctx);
     if (handle < 0) free(ctx);
     return handle;
+}
+
+int64_t fr_threading_spawn_detached(fr_threading_fn1_t fn, int64_t arg) {
+    if (!fn) return -1;
+    if (fr_sched_pool_available()) return fr_sched_pool_spawn((fr_sched_native_fn1_t)fn, arg);
+    thread_arg1_t *ctx = (thread_arg1_t *)calloc(1, sizeof(thread_arg1_t));
+    if (!ctx) return -1;
+    ctx->fn = fn;
+    ctx->arg = arg;
+    fr_thread_t *t = NULL;
+    if (fr_thread_start(&t, detached_trampoline, ctx) != 0) {
+        free(ctx);
+        return -1;
+    }
+    fr_thread_detach(t);
+    return 0;
 }
 
 void fr_threading_spawn_indexed(fr_threading_fn2_t fn, int64_t count) {
@@ -205,10 +242,27 @@ void fr_threading_spawn_indexed(fr_threading_fn2_t fn, int64_t count) {
     free(threads);
 }
 
+int fr_thread_join_result(int64_t handle, int64_t *out) {
+#ifdef FR_HAS_CORO_SUSPEND
+    int64_t pool_res = 0;
+    if (fr_sched_pool_join(handle, &pool_res)) {
+        if (out) *out = pool_res;
+        return 1;
+    }
+#endif
+    thread_arg1_t *state = NULL;
+    fr_thread_t *t = take_thread_slot(handle, &state);
+    if (!t) return 0;
+    int rc = fr_thread_join(t);
+    int64_t res = state ? state->result : 0;
+    free(state);
+    if (rc != 0) return 0;
+    if (out) *out = res;
+    return 1;
+}
+
 int64_t fr_threading_join(int64_t handle) {
-    fr_thread_t *t = take_thread_slot(handle);
-    if (!t) return -1;
-    return fr_thread_join(t) == 0 ? 0 : -1;
+    return fr_thread_join_result(handle, NULL) ? 0 : -1;
 }
 
 void fr_threading_join_all(void) {
@@ -218,4 +272,7 @@ void fr_threading_join_all(void) {
         registry_unlock();
         if (h) fr_threading_join(h);
     }
+#ifdef FR_HAS_CORO_SUSPEND
+    fr_sched_pool_join_all();
+#endif
 }

@@ -4,52 +4,108 @@
 
 #include "forge/http.h"
 #include "http_internal.h"
+#include "sockets.h"
 #include "text_buffer.h"
 #include "forge/tcp.h"
 #include "forge/platform.h"
 #include "forge/thread.h"
 #include "forge_runtime.h"
 #include "forge/arena.h"
-#include <ctype.h>
-#include <limits.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(FORGE_OS_WINDOWS)
-#include <io.h>
-#else
+#if !defined(FORGE_OS_WINDOWS)
 #include <arpa/inet.h>
 #include <errno.h>
-#include <strings.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
 
 #if defined(FORGE_OS_LINUX)
-#include <sys/epoll.h>
+#include <signal.h>
 #include <sys/sendfile.h>
 #include <sys/mman.h>
-#include <unistd.h>
-#elif defined(FORGE_OS_MACOS)
-#include <sys/event.h>
-#include <unistd.h>
 #endif
 
-#define HTTP_ACCEPT_BURST 256
 #define HTTP_NATIVE_QUEUE_HIGH_WATER 2048
 #define FR_HTTP_MAX_REQS 4096
 #define FR_HTTP_MAX_SERVERS 256
-#define FR_HTTP_MAX_BODY (8 * 1024 * 1024)
-/* Idle-read timeout applied to accepted request sockets (SO_RCVTIMEO), matching
- * the convention used by serve_client/http_routing/http_tls/http_uring: a client
- * that stops sending mid-request (Slowloris) gets its recv() unblocked and the
- * connection torn down instead of tying up a coroutine/worker forever. */
-#define HTTP_IO_TIMEOUT_MS 5000
+#define HTTP_BUDGET (64 * 1024 * 1024)
+#define HTTP_PENDING 256
+#ifdef FORGE_OS_WINDOWS
+static SRWLOCK registry = SRWLOCK_INIT;
+static CONDITION_VARIABLE unlinked = CONDITION_VARIABLE_INIT;
+#define wait_unlinked() SleepConditionVariableSRW(&unlinked, &registry, INFINITE, 0)
+#define signal_unlinked() WakeAllConditionVariable(&unlinked)
+#define lock_registry() AcquireSRWLockExclusive(&registry)
+#define unlock_registry() ReleaseSRWLockExclusive(&registry)
+#define http_poll WSAPoll
+#define socket_error() WSAGetLastError()
+#else
+#include <pthread.h>
+#include <poll.h>
+#include <time.h>
+static pthread_mutex_t registry = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t unlinked = PTHREAD_COND_INITIALIZER;
+#define wait_unlinked() pthread_cond_wait(&unlinked, &registry)
+#define signal_unlinked() pthread_cond_broadcast(&unlinked)
+#define lock_registry() pthread_mutex_lock(&registry)
+#define unlock_registry() pthread_mutex_unlock(&registry)
+#define http_poll poll
+#define socket_error() errno
+#endif
+
+/* Shared by its server and every request still sending it. */
+struct fr_http_response {
+    atomic_int refs;
+    int file; /* sendfile source with the same bytes as data, or -1. */
+    size_t length;
+    char data[];
+};
+
+typedef struct http_coro_waiter http_coro_waiter_t;
+
+typedef struct http_table {
+    struct http_table *next;
+    fr_mutex_t *lock;
+    fr_cond_t *changed;
+    int listener, wake[2], polling, closing, users, live_head;
+    size_t count, bytes;
+    int pending[HTTP_PENDING]; /* In acceptance order. */
+    int ready[HTTP_PENDING]; /* Completed requests returned by stopped coroutines. */
+    size_t ready_count;
+    fr_thread_t *accept_thread;
+    http_coro_waiter_t *wait_head, *wait_tail;
+    uint64_t sequence, completed; /* completed counts queued responses sent in full. */
+    void *tls_ctx; /* Own reference; set while serving TLS. */
+    fr_http_uring_t *uring;
+} http_table;
+
+#ifdef FR_HAS_CORO_SUSPEND
+struct http_coro_waiter {
+    fr_coro_t *coro;
+    uint64_t ticket;
+    int64_t proc_handle;
+    http_table *table; /* Protected by registry lock. */
+    int in_list;       /* Protected by table->lock. */
+    atomic_int refs;
+    struct http_coro_waiter *next;
+};
+#endif
 
 typedef struct {
-    int64_t sock;
+    http_table *owner;
+    int64_t accepted;
+    uint64_t order;
+    int returned, next_live;
+    short events; /* What a pending socket waits for. */
+    void *tls;
+    fr_http_response_t *response; /* Owns output when set; otherwise output is charged. */
+    char *input, *output;
+    size_t used, want, length, sent;
     char method[16];
     char path[512];
     char *body;
@@ -66,15 +122,36 @@ static fr_http_req_t g_reqs[FR_HTTP_MAX_REQS];
 static fr_http_server_state_t g_servers[FR_HTTP_MAX_SERVERS];
 
 fr_http_server_state_t *fr_http_state(int64_t server) {
-    if (server < 0 || server >= FR_HTTP_MAX_SERVERS) return NULL;
+    if (server >= FR_HTTP_MAX_SERVERS || !fr_socket_is(server, SOCKET_HTTP_SERVER)) return NULL;
     return &g_servers[server];
+}
+
+fr_http_response_t *fr_http_response_new(const char *fields, const char *body) {
+    size_t blen = strlen(body), cap = strlen(fields) + 128;
+    fr_http_response_t *resp = malloc(sizeof(*resp) + cap + blen);
+    if (!resp) return NULL;
+    int n = snprintf(resp->data, cap, "HTTP/1.1 200 OK\r\n%sContent-Length: %zu\r\nConnection: close\r\n\r\n",
+                     fields, blen);
+    memcpy(resp->data + n, body, blen);
+    atomic_init(&resp->refs, 1);
+    resp->file = -1;
+    resp->length = (size_t)n + blen;
+    return resp;
+}
+
+static void response_free(fr_http_response_t *resp) {
+    if (!resp || atomic_fetch_sub(&resp->refs, 1) != 1) return;
+#if defined(FORGE_OS_LINUX)
+    if (resp->file >= 0) close(resp->file);
+#endif
+    free(resp);
 }
 
 /* Find the first "\r\n\r\n" occurring anywhere in buf[0..len). Unlike checking
  * only the tail of the most recently read chunk, this correctly detects the
  * terminator even when a single recv() returned the end of the headers AND
  * some/all of the body in the same call (the common case for real clients). */
-static const char *find_header_terminator(const char *buf, size_t len, size_t previous_len) {
+const char *find_header_terminator(const char *buf, size_t len, size_t previous_len) {
     if (len < 4) return NULL;
     const char *p = buf + (previous_len > 3 ? previous_len - 3 : 0);
     const char *limit = buf + (len - 3);
@@ -87,189 +164,101 @@ static const char *find_header_terminator(const char *buf, size_t len, size_t pr
     return NULL;
 }
 
-/* Reads into buf until the header terminator is found anywhere in the
- * accumulated data. On success, *out_total_len is the number of bytes read so
- * far (headers plus any body bytes that arrived in the same recv()s) and
- * *out_header_len is the offset of the first byte after "\r\n\r\n" — i.e. where
- * the body (if any already buffered) begins. */
-static int recv_until_headers(int fd, char *buf, size_t cap,
-                              size_t *out_total_len, size_t *out_header_len) {
-    size_t len = 0;
-    while (len + 1 < cap) {
-        ssize_t n = fr_sock_recv(fd, buf + len, cap - len - 1);
-        if (n < 0) return -1;
-        if (n == 0) break;
-        len += (size_t)n;
-        buf[len] = '\0';
-        const char *term = find_header_terminator(buf, len, len - (size_t)n);
-        if (term) {
-            *out_total_len = len;
-            *out_header_len = (size_t)(term - buf) + 4;
-            return 0;
-        }
-    }
-    return -1;
-}
-
-static int tcp_send_all(fr_socket_t fd, const void *data, size_t len) {
-    const char *p = data;
-    while (len) {
-#if defined(FORGE_OS_WINDOWS)
-        int n = send(fd, p, len > INT_MAX ? INT_MAX : (int)len, 0);
-        if (n < 0 && WSAGetLastError() == WSAEINTR) continue;
-#else
-        ssize_t n = send(fd, p, len, MSG_NOSIGNAL);
-        if (n < 0 && errno == EINTR) continue;
+static http_table *tables;
+static fr_thread_t *writer;
+static int writer_wake[2], exiting, registered;
+#ifdef FORGE_TEST_HTTP_CLOCK
+int64_t (*fr_http_test_clock)(void);
 #endif
-        if (n <= 0) return -1;
-        p += n;
-        len -= (size_t)n;
-    }
-    return 0;
-}
-
-int fr_http_discard_headers(int client) {
-    /* 8KB, matching common server defaults (e.g. nginx's
-     * large_client_header_buffers) -- 512 bytes is too small for real
-     * browser requests once cookies/User-Agent/Accept-* headers are
-     * included, causing them to be truncated/rejected. Stack-allocated to
-     * match the convention already used by fr_http_accept's read buffer. */
-    char buf[8192];
-    size_t len = 0;
-    while (len + 1 < sizeof(buf)) {
-        ssize_t n = fr_sock_recv(client, buf + len, sizeof(buf) - len - 1);
-        if (n < 0) {
-#if !defined(FORGE_OS_WINDOWS)
-            if (errno == EINTR) continue;
+int64_t fr_http_ms(void) {
+#ifdef FORGE_TEST_HTTP_CLOCK
+    if (fr_http_test_clock) return fr_http_test_clock();
 #endif
-            return -1;
-        }
-        if (n == 0) return -1;
-        len += (size_t)n;
-        buf[len] = '\0';
-        if (find_header_terminator(buf, len, len - (size_t)n)) {
-            return 0;
-        }
-    }
-    return -1;
-}
-
-int fr_http_send_prepared(int client, fr_http_server_state_t *srv) {
-    if (!srv || !srv->cached_resp || srv->cached_len == 0) return -1;
-#if defined(FORGE_OS_LINUX)
-    if (srv->sendfile_fd >= 0 && srv->sendfile_len > 0) {
-        off_t offset = 0;
-        int would_block_retries = 0;
-        while ((size_t)offset < srv->sendfile_len) {
-            ssize_t n = sendfile(client, srv->sendfile_fd, &offset,
-                                 srv->sendfile_len - (size_t)offset);
-            if (n > 0) {
-                would_block_retries = 0;
-                continue;
-            }
-            if (n < 0 && errno == EINTR) continue;
-            if (n < 0 && fr_sock_would_block(errno)) {
-                if (++would_block_retries >= 100000) return -1;
-                fr_platform_sleep_us(50);
-                continue;
-            }
-            return -1;
-        }
-        return 0;
-    }
-#endif
-    return tcp_send_all(client, srv->cached_resp, srv->cached_len);
-}
-
-static int valid_request_target(const char *p, const char *end) {
-    for (; p < end; ++p) {
-        unsigned char c = (unsigned char)*p;
-        if (c == '%') {
-            if (end - p < 3 || !isxdigit((unsigned char)p[1]) || !isxdigit((unsigned char)p[2]))
-                return 0;
-            p += 2;
-        } else if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                     (c >= '0' && c <= '9') || strchr("-._~!$&'()*+,;=:@/?", c))) {
-            return 0;
-        }
-    }
-    return 1;
-}
-
-int fr_http_client_prepare(const char *url, const char *body, fr_http_client_request_t *r) {
-    if (!url || !r) return 0;
 #ifdef FORGE_OS_WINDOWS
-    if (_strnicmp(url, "http://", 7) == 0) url += 7;
+    return GetTickCount64();
 #else
-    if (strncasecmp(url, "http://", 7) == 0) url += 7;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 #endif
-    const char *target = url + strcspn(url, "/?#");
-    const char *end = target + strcspn(target, "#");
-    size_t authority_len = (size_t)(target - url), target_len = (size_t)(end - target);
-    if (authority_len > INT_MAX || target_len > INT_MAX || !valid_request_target(target, end)) return 0;
-    const char *colon = memchr(url, ':', authority_len);
-    size_t host_len = (size_t)((colon ? colon : target) - url);
-    if (host_len == 0 || host_len >= sizeof(r->host)) return 0;
-    memcpy(r->host, url, host_len);
-    r->host[host_len] = '\0';
-    struct in_addr addr;
-    if (inet_pton(AF_INET, r->host, &addr) != 1) return 0;
+}
 
-    r->port = 80;
-    if (colon) {
-        int port = 0;
-        for (const char *p = colon + 1; p < target; ++p) {
-            if (*p < '0' || *p > '9') return 0;
-            port = port * 10 + (*p - '0');
-            if (port > 65535) return 0;
-        }
-        if (!port) return 0;
-        r->port = port;
+static int wake_pair(int pair[2]) {
+#ifdef FORGE_OS_WINDOWS
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int len = sizeof(addr);
+    pair[0] = (int)socket(AF_INET, SOCK_DGRAM, 0);
+    pair[1] = (int)socket(AF_INET, SOCK_DGRAM, 0);
+    if (bind(pair[0], (struct sockaddr *)&addr, len) ||
+        getsockname(pair[0], (struct sockaddr *)&addr, &len) ||
+        connect(pair[1], (struct sockaddr *)&addr, len)) goto fail;
+#else
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) return -1;
+#endif
+    if (!fr_sock_set_nonblocking(pair[0]) && !fr_sock_set_nonblocking(pair[1])) return 0;
+#ifdef FORGE_OS_WINDOWS
+fail:
+#endif
+    fr_sock_close(pair[0]);
+    fr_sock_close(pair[1]);
+    return -1;
+}
+
+static void wake(int pair[2]) {
+    fr_sock_send(pair[1], "w", 1);
+}
+
+#if defined(FORGE_OS_LINUX)
+/* sendfile has no MSG_NOSIGNAL: absorb the SIGPIPE a departed peer raises. */
+static ssize_t send_file(int fd, int file, size_t len) {
+    sigset_t sigpipe, before, pending;
+    sigemptyset(&sigpipe);
+    sigaddset(&sigpipe, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &sigpipe, &before);
+    sigpending(&pending);
+    off_t offset = 0;
+    ssize_t n = 1;
+    while (n > 0 && (size_t)offset < len) {
+        n = sendfile(fd, file, &offset, len - (size_t)offset);
+        if (n < 0 && errno == EINTR) n = 1;
     }
-    r->body_len = body ? strlen(body) : 0;
-    char length_field[32 + sizeof(size_t) * 3] = "";
-    if (body) {
-        int n = snprintf(length_field, sizeof(length_field), "Content-Length: %zu\r\n", r->body_len);
-        if (n < 0 || (size_t)n >= sizeof(length_field)) return 0;
+    int err = errno;
+    if (n < 0 && err == EPIPE && !sigismember(&pending, SIGPIPE))
+        while (sigtimedwait(&sigpipe, NULL, &(struct timespec){0}) < 0 && errno == EINTR) {}
+    pthread_sigmask(SIG_SETMASK, &before, NULL);
+    return n > 0 || (n < 0 && fr_sock_would_block(err)) ? (ssize_t)offset : -1;
+}
+#endif
+
+/* Bytes sent, 0 if the socket must first become ready for r->events, or -1. */
+static ssize_t send_some(int fd, fr_http_req_t *r, const char *data, size_t len) {
+    if (r->tls) return fr_http_tls_write(r->tls, data, len, &r->events);
+    r->events = POLLOUT;
+    ssize_t n = fr_sock_send(fd, data, len);
+    if (n > 0) return n;
+    return n < 0 && fr_sock_would_block(socket_error()) ? 0 : -1;
+}
+
+static void clear_server(fr_http_server_state_t *srv) {
+    response_free(srv->response);
+    fr_http_tls_ctx_free(srv->tls_ctx);
+    *srv = (fr_http_server_state_t){0};
+}
+
+/* Caller holds the registry. Returns 1 for a server, turning a TCP listener into
+ * one first: from then on only fr_http_server_close may close it, since the
+ * listener's table must go with it. port is what extra workers join; -1 makes
+ * them share this listener. */
+static int claim_server(int64_t server, int64_t port) {
+    if (fr_socket_is(server, SOCKET_HTTP_SERVER)) return 1;
+    if (!fr_socket_change(server, SOCKET_LISTENER, SOCKET_HTTP_SERVER)) return 0;
+    if (server < FR_HTTP_MAX_SERVERS) {
+        clear_server(&g_servers[server]); /* A raw close can leave the slot filled. */
+        g_servers[server].port = port;
     }
-    size_t capacity;
-    if (!text_size((size_t)(end - url), sizeof(length_field) +
-                   sizeof("POST / HTTP/1.1\r\nHost: \r\nConnection: close\r\n\r\n"), &capacity)) return 0;
-    char *header = malloc(capacity);
-    if (!header) return 0;
-    int n = snprintf(header, capacity, "%s %s%.*s HTTP/1.1\r\nHost: %.*s\r\n%sConnection: close\r\n\r\n",
-                     body ? "POST" : "GET", *target == '/' ? "" : "/", (int)target_len, target,
-                     (int)authority_len, url, length_field);
-    if (n < 0 || (size_t)n >= capacity) { free(header); return 0; }
-    r->header = header;
-    r->header_len = (size_t)n;
     return 1;
-}
-
-static char *http_exchange(const char *url, const char *body) {
-    fr_http_client_request_t r;
-    if (!fr_http_client_prepare(url, body, &r)) return NULL;
-    int64_t sock = fr_tcp_connect(r.host, r.port);
-    if (sock < 0) { free(r.header); return NULL; }
-
-    int sent = tcp_send_all((fr_socket_t)sock, r.header, r.header_len);
-    free(r.header);
-    if (sent == 0 && r.body_len) sent = tcp_send_all((fr_socket_t)sock, body, r.body_len);
-    char *resp = sent == 0 ? fr_tcp_recv(sock) : NULL;
-    fr_tcp_close(sock);
-    if (resp) {
-        char *start = strstr(resp, "\r\n\r\n");
-        if (start) memmove(resp, start + 4, strlen(start + 4) + 1);
-    }
-    return resp;
-}
-
-char *fr_http_get(const char *url) {
-    return http_exchange(url, NULL);
-}
-
-char *fr_http_post(const char *url, const char *body) {
-    return http_exchange(url, body ? body : "");
 }
 
 int64_t fr_http_listen(int64_t port) {
@@ -293,17 +282,13 @@ int64_t fr_http_listen(int64_t port) {
         /* Additional workers must join this port, not request new ports. */
         port = ntohs(addr.sin_port);
     }
-    g_servers[sock].listen_sock = sock;
-    g_servers[sock].port = port;
-    g_servers[sock].cached_resp = NULL;
-    g_servers[sock].cached_len = 0;
-    g_servers[sock].sendfile_fd = -1;
-    g_servers[sock].sendfile_len = 0;
-    g_servers[sock].tls_ctx = NULL;
-    return sock;
+    lock_registry();
+    int claimed = claim_server(sock, port);
+    unlock_registry();
+    return claimed ? sock : -1;
 }
 
-static int header_ci_equal(const char *a, const char *b, size_t n) {
+int fr_http_ci_equal(const char *a, const char *b, size_t n) {
     for (size_t i = 0; i < n; i++) {
         char ca = a[i], cb = b[i];
         if (ca >= 'A' && ca <= 'Z') ca = (char)(ca - 'A' + 'a');
@@ -313,7 +298,7 @@ static int header_ci_equal(const char *a, const char *b, size_t n) {
     return 1;
 }
 
-static int is_tchar(unsigned char c) {
+int fr_http_is_tchar(unsigned char c) {
     return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
            (c != '\0' && strchr("!#$%&'*+-.^_`|~", c) != NULL);
 }
@@ -321,7 +306,7 @@ static int is_tchar(unsigned char c) {
 size_t fr_http_parse_request_line(const char *buf, size_t len, char *method, size_t method_cap,
                                   char *path, size_t path_cap) {
     size_t i = 0;
-    while (i < len && is_tchar((unsigned char)buf[i])) i++;
+    while (i < len && fr_http_is_tchar((unsigned char)buf[i])) i++;
     size_t method_len = i;
     if (method_len == 0 || method_len >= method_cap || i >= len || buf[i] != ' ') return 0;
 
@@ -343,54 +328,58 @@ size_t fr_http_parse_request_line(const char *buf, size_t len, char *method, siz
     return i + version_len;
 }
 
+const char *fr_http_next_field(const char *p, const char *end, fr_http_field_t *field) {
+    const char *eol = memchr(p, '\r', (size_t)(end - p));
+    if (!eol || end - eol < 2 || eol[1] != '\n') return NULL;
+    const char *q = p;
+    while (q < eol && fr_http_is_tchar((unsigned char)*q)) q++;
+    if (q == p || q == eol || *q != ':') return NULL;
+    const char *v = q + 1, *ve = eol;
+    for (const char *c = v; c < eol; c++) {
+        unsigned char ch = (unsigned char)*c;
+        if ((ch < 0x20 && ch != '\t') || ch == 0x7F) return NULL;
+    }
+    while (v < ve && (*v == ' ' || *v == '\t')) v++;
+    while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
+    *field = (fr_http_field_t){p, v, (size_t)(q - p), (size_t)(ve - v)};
+    return eol + 2;
+}
+
+int fr_http_field_is(const fr_http_field_t *field, const char *name) {
+    return field->name_len == strlen(name) && fr_http_ci_equal(field->name, name, field->name_len);
+}
+
+int fr_http_field_length(const fr_http_field_t *field, size_t *out) {
+    size_t n = 0;
+    if (!field->value_len) return -1;
+    for (size_t i = 0; i < field->value_len; i++) {
+        char c = field->value[i];
+        if (c < '0' || c > '9') return -1;
+        /* Stay above the limit without overflowing, and check the other digits. */
+        if (n <= FR_HTTP_MAX_BODY) n = n * 10 + (size_t)(c - '0');
+    }
+    *out = n;
+    return n > FR_HTTP_MAX_BODY ? -2 : 0;
+}
+
 static int parse_header_fields(const char *p, const char *end, size_t *out_len) {
     int have_len = 0;
     size_t length = 0;
     while (p < end) {
-        const char *eol = memchr(p, '\r', (size_t)(end - p));
-        if (!eol || end - eol < 2 || eol[1] != '\n') return -1;
-
-        const char *q = p;
-        while (q < eol && is_tchar((unsigned char)*q)) q++;
-        if (q == p || q == eol || *q != ':') return -1;
-        size_t name_len = (size_t)(q - p);
-
-        const char *v = q + 1;
-        if (name_len == 17 && header_ci_equal(p, "transfer-encoding", 17)) return -1;
-        if (name_len == 14 && header_ci_equal(p, "content-length", 14)) {
-            const char *ve = eol;
-            while (v < ve && (*v == ' ' || *v == '\t')) v++;
-            while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
-            size_t n = 0;
-            if (v == ve) return -1;
-            for (; v < ve; v++) {
-                if (*v < '0' || *v > '9') return -1;
-                n = n * 10 + (size_t)(*v - '0');
-                if (n > FR_HTTP_MAX_BODY) return -1;
-            }
-            if (have_len && n != length) return -1;
+        fr_http_field_t field;
+        p = fr_http_next_field(p, end, &field);
+        if (!p || fr_http_field_is(&field, "transfer-encoding")) return -1;
+        if (fr_http_field_is(&field, "content-length")) {
+            size_t n;
+            if (fr_http_field_length(&field, &n) || (have_len && n != length)) return -1;
             have_len = 1;
             length = n;
-        } else {
-            int invalid = 0;
-            for (const char *c = v; c < eol; c++) {
-                unsigned char ch = (unsigned char)*c;
-                invalid |= (ch < 0x20 && ch != '\t') || ch == 0x7F;
-            }
-            if (invalid) return -1;
         }
-        p = eol + 2;
     }
     *out_len = length;
     return 0;
 }
 
-/* raw[0..total_len) holds everything read so far; raw[0..header_len) is the
- * headers (including the trailing "\r\n\r\n"); raw[header_len..total_len) is
- * whatever body bytes already arrived in the same recv()s as the headers. If
- * Content-Length says there is more body than that, the remainder is read
- * from fd (which already has the idle-read timeout set on it). Returns -1,
- * with no arena left allocated, unless the whole request was received. */
 int fr_http_parse_head(const char *raw, size_t header_len, char *method, size_t method_cap,
                        char *path, size_t path_cap, size_t *body_len) {
     size_t line_len = fr_http_parse_request_line(raw, header_len, method, method_cap, path, path_cap);
@@ -399,81 +388,573 @@ int fr_http_parse_head(const char *raw, size_t header_len, char *method, size_t 
     return 0;
 }
 
-static int parse_http_request(int fd, const char *raw, size_t total_len,
-                              size_t header_len, fr_http_req_t *req) {
-    size_t want = 0;
-    if (fr_http_parse_head(raw, header_len, req->method, sizeof(req->method),
-                           req->path, sizeof(req->path), &want) < 0)
-        return -1;
-    if (want == 0) return 0;
+static void http_exit(void);
 
-    req->arena = fr_arena_create(0);
-    char *body = req->arena ? (char *)fr_arena_alloc(req->arena, want + 1, 1) : NULL;
-    if (!body) goto fail;
+static http_table *lookup(int fd) {
+    for (http_table *t = tables; t; t = t->next)
+        if (t->listener == fd) return t;
+    return NULL;
+}
 
-    size_t got = total_len - header_len;
-    if (got > want) got = want;
-    memcpy(body, raw + header_len, got);
-    while (got < want) {
-        ssize_t n = fr_sock_recv(fd, body + got, want - got);
-        if (n <= 0) goto fail;
-        got += (size_t)n;
+static http_table *create_table(int fd) {
+    if (exiting || fr_sock_set_nonblocking(fd)) return NULL;
+#ifdef FORGE_HAS_TLS
+    /* Register OpenSSL cleanup first so http_exit joins the writer before it runs. */
+    if (!registered) fr_http_tls_init();
+#endif
+    if (!registered && atexit(http_exit)) return NULL;
+    registered = 1;
+    http_table *t = calloc(1, sizeof(*t));
+    if (!t) return NULL;
+    t->lock = fr_mutex_create();
+    t->changed = fr_cond_create();
+    if (!t->lock || !t->changed || wake_pair(t->wake)) {
+        if (t->lock) fr_mutex_destroy(t->lock);
+        if (t->changed) fr_cond_destroy(t->changed);
+        free(t);
+        return NULL;
     }
-    body[want] = '\0';
-    req->body = body;
-    return 0;
+    t->listener = fd;
+    t->next = tables;
+    tables = t;
+    return t;
+}
 
-fail:
-    if (req->arena) fr_arena_destroy(req->arena);
-    req->arena = NULL;
+static void remove_pending(http_table *t, size_t i) {
+    memmove(t->pending+i, t->pending+i+1, (--t->count-i)*sizeof(int));
+    fr_cond_broadcast(t->changed);
+}
+
+static void drop_output(http_table *t, fr_http_req_t *r) {
+    if (r->response) response_free(r->response);
+    else {
+        t->bytes -= r->length;
+        free(r->output);
+    }
+    r->response = NULL;
+    r->output = NULL;
+    r->length = r->sent = 0;
+}
+
+/* Drops any registry entry, such as one a raw close left behind. Another table
+ * can accept a released number next and does not share this one's lock: going
+ * through the socket registry on both sides orders their uses of the slot. */
+static void forget_socket(int fd) {
+    fr_socket_remove(fd, ~0);
+}
+
+static void release(int fd) {
+    fr_http_req_t *r = &g_reqs[fd];
+    response_free(r->response);
+    if (r->tls) fr_http_tls_close(r->tls);
+    free(r->input);
+    *r = (fr_http_req_t){0};
+    forget_socket(fd);
+    fr_sock_close(fd);
+}
+
+static void discard(http_table *t, size_t i) {
+    int fd = t->pending[i];
+    fr_http_req_t *r = &g_reqs[fd];
+    remove_pending(t, i);
+    if (!r->output && t->polling) wake(t->wake);
+    drop_output(t, r);
+    if (r->returned) {
+        shutdown(fd, 1);
+        return;
+    }
+    if (r->want) t->bytes -= r->used;
+    release(fd);
+}
+
+static int reserve_bytes(http_table *t, int fd, size_t n) {
+    if (n > HTTP_BUDGET) return -1;
+    while (n > HTTP_BUDGET - t->bytes) {
+        size_t victim = t->count, largest = 0;
+        for (size_t i = 0; i < t->count; i++) {
+            fr_http_req_t *r = &g_reqs[t->pending[i]];
+            size_t bytes = r->response ? 0 : r->output ? r->length : (r->want ? r->used : 0);
+            if (bytes > largest) {
+                largest = bytes;
+                victim = i;
+            }
+        }
+        /* The receiver is not discarded here: its caller drops it on failure. */
+        if (!largest || t->pending[victim] == fd) return -1;
+        discard(t, victim);
+    }
+    t->bytes += n;
+    return 0;
+}
+
+static void make_slot(http_table *t) {
+    if (t->count < HTTP_PENDING) return;
+    size_t oldest = 0;
+    for (size_t i = 0; i < t->count; i++) {
+        fr_http_req_t *r = &g_reqs[t->pending[i]];
+        if (!r->output) { oldest = i; break; }
+        if (r->order < g_reqs[t->pending[oldest]].order) oldest = i;
+    }
+    discard(t, oldest);
+}
+
+static void add_pending(http_table *t, int fd) {
+    make_slot(t);
+    t->pending[t->count++] = fd;
+}
+
+/* With srv set the request is complete at the end of its head, whose fields
+ * are not checked: the response does not depend on them. */
+static int parse_http_request(http_table *t, int fd, const fr_http_server_state_t *srv) {
+    fr_http_req_t *r = &g_reqs[fd];
+    char buf[65536];
+again:;
+    size_t cap = r->want ? r->want-r->used : 8192-r->used;
+    if (cap > sizeof(buf)) cap = sizeof(buf);
+    ssize_t n;
+    if (r->tls) {
+        n = fr_http_tls_read(r->tls, buf, cap, &r->events);
+        if (!n) return 0;
+    } else {
+        n = fr_sock_recv(fd, buf, cap);
+        if (n < 0 && fr_sock_would_block(socket_error())) return 0;
+    }
+    if (n <= 0 || fr_http_ms()-r->accepted >= (r->want ? 30000 : 5000)) return -1;
+    if (r->want && reserve_bytes(t, fd, (size_t)n)) return -1;
+    char *p = realloc(r->input, r->used+n);
+    if (!p) {
+        if (r->want) t->bytes -= n;
+        return -1;
+    }
+    r->input = p;
+    memcpy(p+r->used, buf, n);
+    r->used += n;
+    if (!r->want) {
+        const char *end = find_header_terminator(p, r->used, r->used-n);
+        if (!end) {
+            if (r->used == 8192) return -1;
+            if (r->tls) goto again; /* Decrypted bytes do not wake poll. */
+            return 0;
+        }
+        size_t head = (size_t)(end-p)+4;
+        if (srv) {
+            if (srv->route && !(r->response = srv->route(p, head))) return -1;
+            r->used = 0;
+            goto complete;
+        }
+        if (fr_http_parse_head(p, head, r->method, sizeof(r->method), r->path,
+                               sizeof(r->path), &r->want)) return -1;
+        size_t body = r->used-head;
+        if (body > r->want) body = r->want;
+        memmove(p, p+head, body);
+        r->used = 0;
+        if (reserve_bytes(t, fd, body)) return -1;
+        r->used = body;
+    }
+    if (r->used < r->want) {
+        if (r->tls) goto again;
+        return 0;
+    }
+    if (r->want) {
+        r->arena = fr_arena_create(r->want+1);
+        if (!r->arena) return -1;
+        r->body = fr_arena_alloc(r->arena, r->want+1, 1);
+        if (!r->body) { fr_arena_destroy(r->arena); return -1; }
+        memcpy(r->body, p, r->want);
+        r->body[r->want] = 0;
+    }
+complete:
+    /* Serve modes keep their requests to themselves. */
+    if (!srv && fr_socket_add(fd, SOCKET_HTTP_REQUEST)) {
+        if (r->arena) fr_arena_destroy(r->arena);
+        return -1;
+    }
+    free(p);
+    r->input = NULL;
+    r->returned = 1;
+    r->next_live = t->live_head;
+    t->live_head = fd+1;
+    return 1;
+}
+
+static int pop_ready_locked(http_table *t) {
+    if (!t->ready_count) return -1;
+    int fd = t->ready[0];
+    memmove(t->ready, t->ready + 1, (--t->ready_count) * sizeof(int));
+    return fd;
+}
+
+/* srv is set by the serve modes, which leave returned requests to other accepts.
+ * With seen, also returns -1 once a queued response has been sent in full since
+ * *seen was read. With stop_no_waiters, returns -2 once no coroutine waits. */
+static int accept_complete(http_table *t, const fr_http_server_state_t *srv,
+                           const uint64_t *seen, int stop_no_waiters) {
+    while (!t->closing && (!seen || t->completed == *seen)) {
+        if (stop_no_waiters && !t->wait_head) return -2;
+        if (!srv && t->ready_count) return pop_ready_locked(t);
+        if (t->uring && fr_http_uring_arm(t->uring)) {
+            fr_http_uring_close(t->uring);
+            t->uring = NULL;
+        }
+        int source = t->uring ? fr_http_uring_fd(t->uring) : t->listener;
+        struct pollfd fds[HTTP_PENDING+2] = {{source, POLLIN, 0}, {t->wake[0], POLLIN, 0}};
+        int count = 2, timeout = 30000;
+        int64_t now = fr_http_ms();
+        for (size_t i = 0; i < t->count;) {
+            int fd = t->pending[i];
+            fr_http_req_t *r = &g_reqs[fd];
+            if (!r->output) {
+                int64_t left = r->accepted + (r->want ? 30000 : 5000) - now;
+                if (left <= 0) { discard(t, i); continue; }
+                if (left < timeout) timeout = (int)left;
+                fds[count++] = (struct pollfd){fd, r->events, 0};
+            }
+            i++;
+        }
+        fr_mutex_unlock(t->lock);
+        int ready = http_poll(fds, count, timeout);
+        int err = socket_error();
+        fr_mutex_lock(t->lock);
+        if (t->closing) break;
+        if (ready < 0 && err == EINTR) continue;
+        if (ready < 0 || (fds[0].revents & (POLLERR|POLLHUP|POLLNVAL))) break;
+        if (fds[1].revents) {
+            char bytes[256];
+            fr_sock_recv(t->wake[0], bytes, sizeof(bytes));
+            continue;
+        }
+        for (int j = 2; j < count; j++) {
+            if (!fds[j].revents) continue;
+            int fd = (int)fds[j].fd;
+            size_t i = 0;
+            while (i < t->count && t->pending[i] != fd) i++;
+            if (i == t->count) continue;
+            fr_http_req_t *r = &g_reqs[fd];
+            int result = fr_http_ms()-r->accepted >= (r->want ? 30000 : 5000) ? -1 : parse_http_request(t, fd, srv);
+            if (!result) continue;
+            while (t->pending[i] != fd) i--;
+            if (result < 0) discard(t, i);
+            else { remove_pending(t, i); return fd; }
+        }
+        if (fds[0].revents & POLLIN) {
+            int fd = t->uring ? fr_http_uring_accept(t->uring) : fr_sock_accept_nb(t->listener);
+            if (fd < 0) {
+                int error = socket_error();
+                if (fr_sock_would_block(error) || error == EINTR || error == ECONNABORTED) continue;
+                if (!srv || error == EBADF || error == EINVAL || error == ECANCELED) break;
+                /* Servers outlive a shortage of descriptors or memory. */
+                fr_mutex_unlock(t->lock);
+                fr_platform_sleep_us(1000);
+                fr_mutex_lock(t->lock);
+                continue;
+            }
+            int64_t accepted = fr_http_ms();
+            if (fd >= FR_HTTP_MAX_REQS || fr_sock_set_nonblocking(fd)) { fr_sock_close(fd); continue; }
+            void *tls = t->tls_ctx ? fr_http_tls_open(t->tls_ctx, fd) : NULL;
+            if (t->tls_ctx && !tls) { fr_sock_close(fd); continue; }
+            forget_socket(fd);
+            g_reqs[fd] = (fr_http_req_t){.owner=t, .accepted=accepted, .order=++t->sequence,
+                                         .events=POLLIN, .tls=tls};
+            add_pending(t, fd);
+        }
+    }
     return -1;
 }
 
-int64_t fr_http_accept(int64_t server) {
-    int64_t client = fr_tcp_accept(server);
-    if (client < 0) return -1;
-    if (client >= FR_HTTP_MAX_REQS) {
-        fr_tcp_close(client);
-        return -1;
-    }
-
-    if (fr_sock_set_blocking((int)client) != 0 ||
-        fr_sock_set_timeout((int)client, HTTP_IO_TIMEOUT_MS) != 0) {
-        fr_tcp_close(client);
-        return -1;
-    }
-
-    char buf[4096];
-    size_t total_len = 0, header_len = 0;
-    fr_http_req_t req = {0};
-    if (recv_until_headers((int)client, buf, sizeof(buf), &total_len, &header_len) < 0 ||
-        parse_http_request((int)client, buf, total_len, header_len, &req) < 0) {
-        fr_tcp_close(client);
-        return -1;
-    }
-
-    req.sock = client;
-    g_reqs[client] = req;
-    return client;
+/* Returns the listener's table locked and pinned against teardown, or NULL. */
+static http_table *enter_table(int64_t server, const fr_http_server_state_t *srv, int flags) {
+    lock_registry();
+    if (!claim_server(server, -1)) { unlock_registry(); return NULL; }
+    http_table *t = lookup((int)server);
+    if (!t) t = create_table((int)server);
+    if (!t) { unlock_registry(); return NULL; }
+    fr_mutex_lock(t->lock);
+    int ok = !t->closing;
+    if (ok && (flags & FR_HTTP_TLS) && !t->tls_ctx)
+        ok = (t->tls_ctx = fr_http_tls_ctx_ref(srv->tls_ctx)) != NULL;
+    if (ok && (flags & FR_HTTP_URING) && !t->uring) t->uring = fr_http_uring_open(t->listener);
+    if (ok) t->users++;
+    else fr_mutex_unlock(t->lock); /* Before the registry: teardown may free the table. */
+    unlock_registry();
+    return ok ? t : NULL;
 }
 
+static void leave_table(http_table *t) {
+    t->users--;
+    fr_cond_broadcast(t->changed);
+    fr_mutex_unlock(t->lock);
+}
+
+static void discard_returned_locked(http_table *t, int fd) {
+    fr_socket_remove(fd, SOCKET_HTTP_REQUEST);
+    fr_http_req_t *r = &g_reqs[fd];
+    if (!r->returned) return;
+    if (r->arena) fr_arena_destroy(r->arena);
+    int *link = &t->live_head;
+    while (*link && *link != fd + 1) link = &g_reqs[*link - 1].next_live;
+    if (*link == fd + 1) *link = r->next_live;
+    t->bytes -= r->used;
+    r->used = 0;
+    r->body = NULL;
+    r->arena = NULL;
+    r->returned = 0;
+    if (!r->output) release(fd);
+}
+
+static void push_ready_locked(http_table *t, int fd) {
+    if (t->closing || t->ready_count >= HTTP_PENDING) {
+        discard_returned_locked(t, fd);
+        return;
+    }
+    t->ready[t->ready_count++] = fd;
+    if (t->polling) wake(t->wake);
+    fr_cond_broadcast(t->changed);
+}
+
+/* As accept_complete, for one of several callers: the others wait while one polls. */
+static int next_request(http_table *t, const fr_http_server_state_t *srv, const uint64_t *seen,
+                        int stop_no_waiters) {
+    while (t->polling) {
+        if (t->closing) return -1;
+        if (stop_no_waiters && !t->wait_head) return -2;
+        if (!srv && t->ready_count) return pop_ready_locked(t);
+        fr_cond_wait(t->changed, t->lock);
+    }
+    t->polling = 1;
+    int result = accept_complete(t, srv, seen, stop_no_waiters);
+    t->polling = 0;
+    fr_cond_broadcast(t->changed);
+    return result;
+}
+
+int64_t fr_http_accept(int64_t server) {
+    http_table *t = enter_table(server, NULL, 0);
+    if (!t) return -1;
+    int result = next_request(t, NULL, NULL, 0);
+    leave_table(t);
+    return result;
+}
+
+#ifdef FR_HAS_CORO_SUSPEND
+static void waiter_unref(http_coro_waiter_t *w) {
+    if (w && atomic_fetch_sub(&w->refs, 1) == 1) free(w);
+}
+
+static void http_waiter_drop(void *arg, int taken, int delivered, int64_t value) {
+    http_coro_waiter_t *w = (http_coro_waiter_t *)arg;
+    if (!taken) {
+        if (delivered && value >= 0 && value < FR_HTTP_MAX_REQS) {
+            int close_outside = 0;
+            lock_registry();
+            fr_http_req_t *r = &g_reqs[value];
+            http_table *t = r->owner;
+            if (t) {
+                fr_mutex_lock(t->lock);
+                if (r->returned) push_ready_locked(t, (int)value);
+                fr_mutex_unlock(t->lock);
+            } else {
+                close_outside = 1;
+            }
+            unlock_registry();
+            if (close_outside) fr_http_close(value);
+        } else if (!delivered) {
+            int dropped_list_ref = 0;
+            lock_registry();
+            http_table *t = w->table;
+            if (t) {
+                fr_mutex_lock(t->lock);
+                if (w->in_list) {
+                    http_coro_waiter_t *prev = NULL, *cur = t->wait_head;
+                    while (cur && cur != w) { prev = cur; cur = cur->next; }
+                    if (cur == w) {
+                        if (prev) prev->next = w->next;
+                        else t->wait_head = w->next;
+                        if (t->wait_tail == w) t->wait_tail = prev;
+                    }
+                    w->next = NULL;
+                    w->in_list = 0;
+                    w->table = NULL;
+                    dropped_list_ref = 1;
+                    if (t->polling) wake(t->wake);
+                    fr_cond_broadcast(t->changed);
+                }
+                fr_mutex_unlock(t->lock);
+            }
+            unlock_registry();
+            if (dropped_list_ref) waiter_unref(w);
+        }
+    }
+    waiter_unref(w);
+}
+
+/* Ends the first waiter's wait with value: a request, or -1. Returns 1 if the
+ * waiter got it. Unlocks the table meanwhile, since the completion takes the
+ * scheduler lock and the registry comes before the table. */
+static int complete_waiter(http_table *t, int64_t value) {
+    http_coro_waiter_t *w = t->wait_head;
+    t->wait_head = w->next;
+    if (!t->wait_head) t->wait_tail = NULL;
+    w->next = NULL;
+    w->in_list = 0;
+    fr_mutex_unlock(t->lock);
+    int delivered = fr_coro_ext_complete(w->proc_handle, w->coro, w->ticket, value);
+    lock_registry();
+    w->table = NULL;
+    unlock_registry();
+    waiter_unref(w);
+    fr_mutex_lock(t->lock);
+    return delivered;
+}
+
+static void *http_accept_thread_main(void *arg) {
+    http_table *t = (http_table *)arg;
+    fr_mutex_lock(t->lock);
+    while (!t->closing) {
+        if (!t->wait_head) {
+            fr_cond_wait(t->changed, t->lock);
+            continue;
+        }
+        int fd = next_request(t, NULL, NULL, 1);
+        if (fd >= 0) {
+            if (!t->wait_head || !complete_waiter(t, fd)) push_ready_locked(t, fd);
+        } else if (fd == -1) {
+            while (t->wait_head) complete_waiter(t, -1);
+        }
+    }
+    while (t->wait_head) complete_waiter(t, -1);
+    fr_mutex_unlock(t->lock);
+    return NULL;
+}
+
+int fr_http_accept_coro(struct fr_coro *coro, int64_t server, int64_t *out) {
+    int64_t ready_fd = -1;
+    int waiting = 0;
+    if (fr_coro_ext_poll(coro, &ready_fd, &waiting)) {
+        if (out) *out = ready_fd;
+        return 1;
+    }
+    if (waiting) return 0;
+    http_table *t = enter_table(server, NULL, 0);
+    if (!t) {
+        if (out) *out = -1;
+        return 1;
+    }
+    int fd = pop_ready_locked(t);
+    if (fd >= 0) {
+        leave_table(t);
+        if (out) *out = fd;
+        return 1;
+    }
+    if (!t->accept_thread) {
+        if (fr_thread_start(&t->accept_thread, http_accept_thread_main, t) != 0) {
+            t->accept_thread = NULL;
+            leave_table(t);
+            if (out) *out = -1;
+            return 1;
+        }
+    }
+    http_coro_waiter_t *w = (http_coro_waiter_t *)calloc(1, sizeof(*w));
+    if (!w) {
+        leave_table(t);
+        if (out) *out = -1;
+        return 1;
+    }
+    w->coro = coro;
+    w->proc_handle = fr_process_handle(fr_coro_process(coro));
+    w->table = t;
+    w->in_list = 1;
+    atomic_init(&w->refs, 2);
+    w->ticket = fr_coro_ext_begin(coro, http_waiter_drop, w);
+    if (!w->ticket) {
+        free(w);
+        leave_table(t);
+        if (out) *out = -1;
+        return 1;
+    }
+    if (t->wait_tail) t->wait_tail->next = w;
+    else t->wait_head = w;
+    t->wait_tail = w;
+    if (t->polling) wake(t->wake);
+    fr_cond_broadcast(t->changed);
+    leave_table(t);
+    return 0;
+}
+#endif
+
 const char *fr_http_req_method(int64_t req) {
-    if (req < 0 || req >= FR_HTTP_MAX_REQS) return "";
-    return g_reqs[req].method;
+    return fr_socket_is(req, SOCKET_HTTP_REQUEST) ? g_reqs[req].method : "";
 }
 
 const char *fr_http_req_path(int64_t req) {
-    if (req < 0 || req >= FR_HTTP_MAX_REQS) return "";
-    return g_reqs[req].path;
+    return fr_socket_is(req, SOCKET_HTTP_REQUEST) ? g_reqs[req].path : "";
 }
 
 const char *fr_http_req_body(int64_t req) {
-    if (req < 0 || req >= FR_HTTP_MAX_REQS || !g_reqs[req].body) return "";
+    if (!fr_socket_is(req, SOCKET_HTTP_REQUEST) || !g_reqs[req].body) return "";
     return g_reqs[req].body;
+}
+char *fr_http_req_method_text(int64_t req) {
+    return text_copy(fr_http_req_method(req));
+}
+char *fr_http_req_path_text(int64_t req) {
+    return text_copy(fr_http_req_path(req));
+}
+char *fr_http_req_body_text(int64_t req) {
+    return text_copy(fr_http_req_body(req));
+}
+
+static void *write_pending(void *unused) {
+    (void)unused;
+    struct pollfd fds[FR_HTTP_MAX_REQS+1];
+    for (;;) {
+        lock_registry();
+        int count = 1, timeout = 30000;
+        fds[0] = (struct pollfd){writer_wake[0], POLLIN, 0};
+        for (http_table *t = tables; t; t = t->next) {
+            fr_mutex_lock(t->lock);
+            for (size_t i = 0; i < t->count;) {
+                int fd = t->pending[i];
+                fr_http_req_t *r = &g_reqs[fd];
+                if (!r->output) { i++; continue; }
+                int64_t left = r->accepted+30000-fr_http_ms();
+                if (left <= 0) { discard(t, i); continue; }
+                ssize_t n = send_some(fd, r, r->output+r->sent, r->length-r->sent);
+                if (n > 0) r->sent += n;
+                if (r->sent == r->length) {
+                    t->completed++;
+                    if (t->polling) wake(t->wake);
+                }
+                if (r->sent == r->length || n < 0) {
+                    discard(t, i);
+                    continue;
+                }
+                if (left < timeout) timeout = (int)left;
+                fds[count++] = (struct pollfd){fd, r->events, 0};
+                i++;
+            }
+            fr_mutex_unlock(t->lock);
+        }
+        int done = exiting && count == 1;
+        unlock_registry();
+        if (done) return NULL;
+        if (http_poll(fds, count, count == 1 ? -1 : timeout) > 0 && fds[0].revents) {
+            char buf[256];
+            fr_sock_recv(writer_wake[0], buf, sizeof(buf));
+        }
+    }
+}
+
+static int start_writer(void) {
+    if (writer) return 0;
+    if (wake_pair(writer_wake)) return -1;
+    if (!fr_thread_start(&writer, write_pending, NULL)) return 0;
+    fr_sock_close(writer_wake[0]);
+    fr_sock_close(writer_wake[1]);
+    return -1;
 }
 
 void fr_http_respond(int64_t req, int64_t status, const char *body) {
-    if (req < 0 || req >= FR_HTTP_MAX_REQS) return;
+    if (!fr_socket_is(req, SOCKET_HTTP_REQUEST)) return;
     const char *text = "OK";
     if (status == 404) text = "Not Found";
     else if (status == 500) text = "Internal Server Error";
@@ -485,305 +966,286 @@ void fr_http_respond(int64_t req, int64_t status, const char *body) {
                         (long long)status, text, blen);
     if (hlen < 0 || (size_t)hlen >= sizeof(out)) return;
 
-    if (blen > 0 && (size_t)hlen + blen < sizeof(out)) {
-        memcpy(out + hlen, body, blen);
-        tcp_send_all((fr_socket_t)g_reqs[req].sock, out, (size_t)hlen + blen);
-    } else {
-        tcp_send_all((fr_socket_t)g_reqs[req].sock, out, (size_t)hlen);
-        if (blen > 0) tcp_send_all((fr_socket_t)g_reqs[req].sock, body, blen);
+    lock_registry();
+    fr_http_req_t *r = &g_reqs[req];
+    http_table *t = r->owner;
+    if (!t || !r->returned) { unlock_registry(); return; }
+    fr_mutex_lock(t->lock);
+    if (t->closing || r->output || fr_http_ms()-r->accepted >= 30000) goto done;
+    ssize_t n = send_some((int)req, r, out, (size_t)hlen);
+    if (n < 0) goto done;
+    size_t offset = (size_t)n;
+    size_t head = (size_t)hlen-offset;
+    if (!head && blen) {
+        n = send_some((int)req, r, body, blen);
+        if (n < 0) goto done;
+        body += n;
+        blen -= (size_t)n;
     }
+    if (!head && !blen) goto done;
+    if (blen > HTTP_BUDGET-head || start_writer() || reserve_bytes(t, req, head+blen)) goto failed;
+    r->output = malloc(head+blen);
+    if (!r->output) { t->bytes -= head+blen; goto failed; }
+    memcpy(r->output, out+offset, head);
+    if (blen) memcpy(r->output+head, body, blen);
+    r->length = head+blen;
+    add_pending(t, (int)req);
+    wake(writer_wake);
+    goto done;
+failed:
+    shutdown(req, 1);
+done:
+    fr_mutex_unlock(t->lock);
+    unlock_registry();
 }
 
-void fr_http_close(int64_t req) {
-    if (req < 0 || req >= FR_HTTP_MAX_REQS) return;
+static void close_request(int req) {
     /* Destroy this request's own arena (if one was created) instead of
      * resetting a shared thread-local arena: other requests may be
      * concurrently live on the same OS thread (M:N coroutine scheduler),
      * and resetting a shared arena here would silently corrupt their
      * still-in-use body pointers. */
-    if (g_reqs[req].arena) {
-        fr_arena_destroy(g_reqs[req].arena);
-        g_reqs[req].arena = NULL;
+    lock_registry();
+    fr_http_req_t *r = &g_reqs[req];
+    http_table *t = r->owner;
+    if (t) fr_mutex_lock(t->lock);
+    if (r->returned) {
+        if (r->arena) fr_arena_destroy(r->arena);
+        if (t) {
+            int *link = &t->live_head;
+            while (*link != req+1) link = &g_reqs[*link-1].next_live;
+            *link = r->next_live;
+            t->bytes -= r->used;
+        }
+        r->used = 0;
+        r->body = NULL;
+        r->arena = NULL;
+        r->returned = 0;
+        if (!r->output) release(req);
     }
-    int64_t sock = g_reqs[req].sock;
-    g_reqs[req].sock = -1;
-    g_reqs[req].body = NULL;
-    fr_tcp_close(sock);
+    if (t) fr_mutex_unlock(t->lock);
+    unlock_registry();
+}
+
+void fr_http_close(int64_t req) {
+    if (fr_socket_remove(req, SOCKET_HTTP_REQUEST)) close_request((int)req);
+}
+
+/* Caller holds the registry and owns teardown: t->closing was clear. */
+static void stop_table(http_table *t) {
+    fr_mutex_lock(t->lock);
+    t->closing = 1;
+    wake(t->wake);
+    fr_cond_broadcast(t->changed);
+    fr_thread_t *accept_thread = t->accept_thread;
+    t->accept_thread = NULL;
+    fr_mutex_unlock(t->lock);
+    unlock_registry();
+    if (accept_thread) fr_thread_join(accept_thread);
+    fr_mutex_lock(t->lock);
+    while (t->users) fr_cond_wait(t->changed, t->lock);
+    while (t->ready_count) {
+        int fd = pop_ready_locked(t);
+        discard_returned_locked(t, fd);
+    }
+    for (size_t i = t->count; i > 0; i--)
+        if (!g_reqs[t->pending[i-1]].output) discard(t, i-1);
+    fr_mutex_unlock(t->lock);
+    lock_registry();
+    if (writer) wake(writer_wake);
+    fr_mutex_lock(t->lock);
+    unlock_registry();
+    while (t->count) fr_cond_wait(t->changed, t->lock);
+    fr_mutex_unlock(t->lock);
+    lock_registry();
+    if (t->uring) fr_http_uring_close(t->uring);
+    fr_http_tls_ctx_free(t->tls_ctx);
+    http_table **link = &tables;
+    while (*link != t) link = &(*link)->next;
+    *link = t->next;
+    signal_unlinked(); /* Waiters resume once the registry is released. */
+    for (int id = t->live_head; id; id = g_reqs[id-1].next_live)
+        g_reqs[id-1].owner = NULL;
+    fr_sock_close(t->wake[0]);
+    fr_sock_close(t->wake[1]);
+    fr_mutex_destroy(t->lock);
+    fr_cond_destroy(t->changed);
+    free(t);
+}
+
+static void http_exit(void) {
+    lock_registry();
+    while (tables) {
+        if (tables->closing) wait_unlinked();
+        else stop_table(tables);
+    }
+    exiting = 1;
+    if (writer) wake(writer_wake);
+    unlock_registry();
+    if (writer) {
+        fr_thread_join(writer);
+        fr_sock_close(writer_wake[0]);
+        fr_sock_close(writer_wake[1]);
+    }
 }
 
 void fr_http_server_close(int64_t server) {
-    if (server >= 0 && server < FR_HTTP_MAX_SERVERS) {
-        free(g_servers[server].cached_resp);
-        g_servers[server].cached_resp = NULL;
-        g_servers[server].cached_len = 0;
-        if (g_servers[server].sendfile_fd >= 0) {
-#if defined(FORGE_OS_WINDOWS)
-            _close(g_servers[server].sendfile_fd);
-#else
-            close(g_servers[server].sendfile_fd);
-#endif
-            g_servers[server].sendfile_fd = -1;
-            g_servers[server].sendfile_len = 0;
-        }
-    }
-    fr_tcp_close(server);
+    if (!fr_socket_remove(server, SOCKET_LISTENER | SOCKET_HTTP_SERVER)) return;
+    lock_registry();
+    http_table *t = lookup((int)server);
+    if (t && t->closing) { unlock_registry(); return; } /* http_exit owns teardown. */
+    if (t) stop_table(t);
+    if (server < FR_HTTP_MAX_SERVERS) clear_server(&g_servers[server]);
+    fr_sock_close((int)server);
+    unlock_registry();
+}
+
+static void set_response(int64_t server, fr_http_response_t *resp) {
+    lock_registry();
+    fr_http_response_t *old = g_servers[server].response;
+    g_servers[server].response = resp;
+    unlock_registry();
+    response_free(old);
 }
 
 void fr_http_prepare(int64_t server, const char *body) {
-    if (server < 0 || server >= FR_HTTP_MAX_SERVERS) return;
-    free(g_servers[server].cached_resp);
-    g_servers[server].cached_resp = NULL;
-    g_servers[server].cached_len = 0;
-
-    size_t blen = body ? strlen(body) : 0;
-    size_t cap = 128 + blen;
-    char *out = (char *)malloc(cap);
-    if (!out) return;
-    int n = snprintf(out, cap,
-                     "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%.*s",
-                     blen, (int)blen, body ? body : "");
-    if (n <= 0) { free(out); return; }
-    g_servers[server].cached_resp = out;
-    g_servers[server].cached_len = (size_t)n;
+    if (!fr_http_state(server)) return;
+    set_response(server, fr_http_response_new("", body ? body : ""));
 }
 
 void fr_http_prepare_sendfile(int64_t server, const char *body) {
-    fr_http_prepare(server, body);
-    if (server < 0 || server >= FR_HTTP_MAX_SERVERS) return;
-    fr_http_server_state_t *srv = &g_servers[server];
-    if (!srv->cached_resp || srv->cached_len == 0) return;
-
+    if (!fr_http_state(server)) return;
+    fr_http_response_t *resp = fr_http_response_new("", body ? body : "");
 #if defined(FORGE_OS_LINUX)
-    if (srv->sendfile_fd >= 0) {
-        close(srv->sendfile_fd);
-        srv->sendfile_fd = -1;
-        srv->sendfile_len = 0;
-    }
-    int fd = (int)memfd_create("forge_http_resp", MFD_CLOEXEC);
-    if (fd < 0) return;
-    ssize_t wrote = 0;
-    while ((size_t)wrote < srv->cached_len) {
-        ssize_t n = write(fd, srv->cached_resp + wrote, srv->cached_len - (size_t)wrote);
+    int fd = resp ? memfd_create("forge_http_resp", MFD_CLOEXEC) : -1;
+    size_t wrote = 0;
+    while (fd >= 0 && wrote < resp->length) {
+        ssize_t n = write(fd, resp->data + wrote, resp->length - wrote);
         if (n <= 0) {
             close(fd);
-            return;
-        }
-        wrote += n;
+            fd = -1;
+        } else wrote += (size_t)n;
     }
-    srv->sendfile_fd = fd;
-    srv->sendfile_len = srv->cached_len;
-#else
-    (void)body;
+    if (resp) resp->file = fd;
 #endif
+    set_response(server, resp);
+}
+
+/* Attach what a returned request will be sent, unless its route already did. */
+static void take_response(int req, const fr_http_server_state_t *srv) {
+    lock_registry();
+    fr_http_req_t *r = &g_reqs[req];
+    if (!r->response && srv->response) {
+        r->response = srv->response;
+        atomic_fetch_add(&r->response->refs, 1);
+    }
+    unlock_registry();
+}
+
+/* Sends what the socket accepts, leaves the rest to the writer thread and
+ * closes the request. Never blocks. Returns 1 if everything was sent. */
+static int answer(int req) {
+    /* The caller owns a returned request, so sending needs no lock. */
+    fr_http_req_t *r = &g_reqs[req];
+    fr_http_response_t *resp = r->response;
+    ssize_t n = -1;
+    if (resp && fr_http_ms()-r->accepted < 30000) {
+#if defined(FORGE_OS_LINUX)
+        if (resp->file >= 0 && !r->tls) {
+            r->events = POLLOUT;
+            n = send_file(req, resp->file, resp->length);
+        } else
+#endif
+        n = send_some(req, r, resp->data, resp->length);
+    }
+    int done = n >= 0 && (size_t)n == resp->length;
+    if (n >= 0 && !done) {
+        lock_registry();
+        http_table *t = r->owner;
+        if (t) {
+            fr_mutex_lock(t->lock);
+            if (!t->closing && !start_writer()) {
+                r->output = resp->data;
+                r->length = resp->length;
+                r->sent = (size_t)n;
+                add_pending(t, req);
+                wake(writer_wake);
+            }
+            fr_mutex_unlock(t->lock);
+        }
+        unlock_registry();
+    }
+    close_request(req);
+    return done;
+}
+
+static void answer_task(void *arg) {
+    answer((int)(intptr_t)arg);
 }
 
 void fr_http_serve_prepared(int64_t server) {
-    if (server < 0 || server >= FR_HTTP_MAX_SERVERS) return;
-    fr_http_server_state_t *srv = &g_servers[server];
-    if (!srv->cached_resp || srv->cached_len == 0) return;
-
-    int client = (int)fr_tcp_accept(server);
-    if (client < 0) return;
-
-    char discard[4096];
-    fr_sock_recv(client, discard, sizeof(discard));
-    fr_http_send_prepared(client, srv);
-    fr_sock_close(client);
-}
-
-int fr_http_accept_nb(int listen_fd) {
-#if defined(FORGE_OS_LINUX)
-    return fr_sock_accept_nb(listen_fd);
-#else
-    fr_socket_t client = accept((fr_socket_t)listen_fd, NULL, NULL);
-    if (client == FR_SOCK_INVALID) return -1;
-    fr_sock_set_nonblocking((int)client);
-    return (int)client;
-#endif
-}
-
-static void serve_client(fr_http_server_state_t *srv, int client) {
-    if (fr_sock_set_blocking(client) != 0 ||
-        fr_sock_set_timeout(client, 5000) != 0) {
-        fr_sock_close(client);
-        return;
+    fr_http_server_state_t *srv = fr_http_state(server);
+    if (!srv || !srv->response) return;
+    http_table *t = enter_table(server, srv, 0);
+    if (!t) return;
+    uint64_t seen = t->completed;
+    int req, done = 0;
+    while (!done && (req = next_request(t, srv, &seen, 0)) >= 0) {
+        fr_mutex_unlock(t->lock);
+        take_response(req, srv);
+        done = answer(req);
+        fr_mutex_lock(t->lock);
     }
-    if (fr_http_discard_headers(client) < 0) {
-        fr_sock_close(client);
-        return;
-    }
-    if (fr_http_send_prepared(client, srv) < 0) {
-        fr_sock_close(client);
-        return;
-    }
-    fr_sock_close(client);
-}
-
-typedef struct {
-    int client;
-    fr_http_server_state_t *srv;
-} http_serve_ctx_t;
-
-static fr_scheduler_t *g_http_sched;
-
-static void http_serve_task(void *arg) {
-    http_serve_ctx_t *ctx = (http_serve_ctx_t *)arg;
-    if (!ctx) return;
-    serve_client(ctx->srv, ctx->client);
-    free(ctx);
-}
-
-static int http_submit_client(fr_http_server_state_t *srv, int client) {
-    if (!g_http_sched) {
-        serve_client(srv, client);
-        return 0;
-    }
-    if (fr_sched_pool_queued(g_http_sched) >= HTTP_NATIVE_QUEUE_HIGH_WATER) {
-        fr_sock_close(client);
-        return -1;
-    }
-
-    http_serve_ctx_t *ctx = (http_serve_ctx_t *)malloc(sizeof(http_serve_ctx_t));
-    if (!ctx) {
-        fr_sock_close(client);
-        return -1;
-    }
-    ctx->client = client;
-    ctx->srv = srv;
-    if (fr_sched_pool_submit(g_http_sched, http_serve_task, ctx) != 0) {
-        free(ctx);
-        fr_sock_close(client);
-        return -1;
-    }
-    return 0;
-}
-
-static int accept_one_client(int listen_fd) {
-    int client = fr_http_accept_nb(listen_fd);
-    if (client >= 0) return client;
-#if !defined(FORGE_OS_WINDOWS)
-    int err = errno;
-    if (fr_sock_would_block(err)) return -1;
-    if (err == EMFILE || err == ENFILE) {
-        fr_platform_sleep_us(1000);
-        return -2;
-    }
-#endif
-    return -1;
-}
-
-static void accept_clients(int listen_fd, fr_http_server_state_t *srv) {
-    for (int burst = 0; burst < HTTP_ACCEPT_BURST; burst++) {
-        int client = accept_one_client(listen_fd);
-        if (client == -2) break;
-        if (client < 0) break;
-        http_submit_client(srv, client);
-    }
-}
-
-void fr_http_tune_server(void) {
-    fr_platform_tune_for_server();
-}
-
-#if !defined(FORGE_OS_LINUX)
-static void drain_accept_queue(int listen_fd, fr_http_server_state_t *srv) {
-    accept_clients(listen_fd, srv);
-}
-#endif
-
-#if defined(FORGE_OS_LINUX)
-static void http_serve_event_loop(int listen_fd, fr_http_server_state_t *srv) {
-    int epfd = epoll_create1(EPOLL_CLOEXEC);
-    if (epfd < 0) return;
-    fr_sock_set_nonblocking(listen_fd);
-    struct epoll_event ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.events = EPOLLIN;
-    ev.data.fd = listen_fd;
-    if (epoll_ctl(epfd, EPOLL_CTL_ADD, listen_fd, &ev) < 0) {
-        close(epfd);
-        return;
-    }
-    struct epoll_event events[128];
-    for (;;) {
-        int n = epoll_wait(epfd, events, 128, -1);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            continue;
-        }
-        for (int i = 0; i < n; i++) {
-            if (events[i].data.fd != listen_fd) continue;
-            accept_clients(listen_fd, srv);
-        }
-    }
-}
-#elif defined(FORGE_OS_MACOS)
-static void http_serve_event_loop(int listen_fd, fr_http_server_state_t *srv) {
-    int kq = kqueue();
-    if (kq < 0) return;
-    fr_sock_set_nonblocking(listen_fd);
-    struct kevent change;
-    EV_SET(&change, listen_fd, EVFILT_READ, EV_ADD, 0, 0, NULL);
-    kevent(kq, &change, 1, NULL, 0, NULL);
-    struct kevent events[64];
-    for (;;) {
-        int n = kevent(kq, NULL, 0, events, 64, NULL);
-        if (n < 0) continue;
-        for (int i = 0; i < n; i++) {
-            if ((int)events[i].ident == listen_fd) drain_accept_queue(listen_fd, srv);
-        }
-    }
-}
-#else
-static void http_serve_event_loop(int listen_fd, fr_http_server_state_t *srv) {
-    fr_sock_set_nonblocking(listen_fd);
-    for (;;) drain_accept_queue(listen_fd, srv);
-}
-#endif
-
-void fr_http_epoll_event_loop(int listen_fd, fr_http_server_state_t *srv) {
-    http_serve_event_loop(listen_fd, srv);
-}
-
-void fr_http_serve_forever(int64_t server) {
-    if (server < 0 || server >= FR_HTTP_MAX_SERVERS) return;
-    fr_http_server_state_t *srv = &g_servers[server];
-    if (!srv->cached_resp || srv->cached_len == 0) return;
-    http_serve_event_loop((int)server, srv);
+    leave_table(t);
 }
 
 void fr_http_serve_ok(int64_t server, const char *body) {
-    if (server < 0 || server >= FR_HTTP_MAX_SERVERS) return;
-    fr_http_server_state_t *srv = &g_servers[server];
-    if (!srv->cached_resp) fr_http_prepare(server, body);
+    fr_http_server_state_t *srv = fr_http_state(server);
+    if (!srv) return;
+    if (!srv->response) fr_http_prepare(server, body);
     fr_http_serve_prepared(server);
 }
 
 typedef struct {
     int listen_fd;
     fr_http_server_state_t *srv;
-    int worker_id;
-    void (*loop_fn)(int listen_fd, fr_http_server_state_t *srv);
+    fr_scheduler_t *pool; /* NULL answers on the accepting thread. */
+    int flags;
 } http_worker_ctx_t;
 
+static void serve_loop(const http_worker_ctx_t *ctx) {
+    http_table *t = enter_table(ctx->listen_fd, ctx->srv, ctx->flags);
+    if (!t) return;
+    int req;
+    while ((req = next_request(t, ctx->srv, NULL, 0)) >= 0) {
+        fr_mutex_unlock(t->lock);
+        take_response(req, ctx->srv);
+        if (!ctx->pool) answer(req);
+        else if (fr_sched_pool_queued(ctx->pool) >= HTTP_NATIVE_QUEUE_HIGH_WATER ||
+                 fr_sched_pool_submit(ctx->pool, answer_task, (void *)(intptr_t)req))
+            close_request(req);
+        fr_mutex_lock(t->lock);
+    }
+    leave_table(t);
+}
+
 static void *http_worker_main(void *arg) {
-    http_worker_ctx_t *ctx = (http_worker_ctx_t *)arg;
     /* Preserve the starting thread's affinity; ordinals are not CPU IDs. */
-    ctx->loop_fn(ctx->listen_fd, ctx->srv);
+    serve_loop(arg);
     return NULL;
 }
 
-void fr_http_spawn_workers(int64_t server, fr_http_server_state_t *srv, int threads,
-                           void (*loop_fn)(int listen_fd, fr_http_server_state_t *srv)) {
-    if (!srv || !loop_fn) return;
-    fr_http_tune_server();
+static void spawn_workers(int64_t server, int threads, fr_scheduler_t *pool, int flags) {
+    fr_http_server_state_t *srv = &g_servers[server];
+    http_worker_ctx_t self = {(int)server, srv, pool, flags};
+    fr_platform_tune_for_server();
 
     int cpus = fr_http_default_cpu_count();
     if (cpus < 1) cpus = 1;
-    int accept_workers = (int)(threads > 0 ? threads : cpus);
+    int accept_workers = threads > 0 ? threads : cpus;
 
     if (accept_workers == 1) {
-        loop_fn((int)server, srv);
+        serve_loop(&self);
         return;
     }
 
@@ -795,7 +1257,7 @@ void fr_http_spawn_workers(int64_t server, fr_http_server_state_t *srv, int thre
      * before the caller elects to start a multi-worker server. */
     http_worker_ctx_t *ctxs = (http_worker_ctx_t *)calloc((size_t)accept_workers, sizeof(http_worker_ctx_t));
     if (!ctxs) {
-        loop_fn((int)server, srv);
+        serve_loop(&self);
         return;
     }
 
@@ -806,21 +1268,18 @@ void fr_http_spawn_workers(int64_t server, fr_http_server_state_t *srv, int thre
 #if defined(FORGE_OS_LINUX) || defined(FORGE_OS_MACOS)
             fd = server;
 #else
-            /* The generic accept loop polls; do not multiply idle spinning
-             * when this platform cannot provide separate worker listeners. */
+            /* Without separate listeners one accept loop is enough. */
             break;
 #endif
         }
+        ctxs[started] = self;
         ctxs[started].listen_fd = (int)fd;
-        ctxs[started].srv = srv;
-        ctxs[started].worker_id = started;
-        ctxs[started].loop_fn = loop_fn;
         fr_thread_t *tid = NULL;
         if (fr_thread_start(&tid, http_worker_main, &ctxs[started]) != 0) {
-            if (fd != server) fr_sock_close((int)fd);
+            if (fd != server) fr_tcp_close(fd);
             if (i == 0) {
                 free(ctxs);
-                loop_fn((int)server, srv);
+                serve_loop(&self);
                 return;
             }
             continue;
@@ -842,29 +1301,38 @@ void fr_http_spawn_workers(int64_t server, fr_http_server_state_t *srv, int thre
     fr_platform_sleep_forever();
 }
 
+void fr_http_serve_workers(int64_t server, int64_t threads, int pool_workers, int flags) {
+    fr_http_server_state_t *srv = fr_http_state(server);
+    if (!srv || (!srv->response && !srv->route)) return;
+    fr_scheduler_t *pool = pool_workers > 0 ? fr_scheduler_create(pool_workers) : NULL;
+    if (pool) {
+        fr_scheduler_start(pool);
+        if (fr_scheduler_global() != pool) { /* No worker started. */
+            fr_scheduler_destroy(pool);
+            pool = NULL;
+        }
+    }
+    spawn_workers(server, (int)threads, pool, flags);
+    /* Only an inline accept loop returns, once the server is closed. */
+    if (pool) {
+        fr_scheduler_run(pool); /* Finish queued answers, then stop. */
+        fr_scheduler_destroy(pool);
+    }
+}
+
+void fr_http_serve_forever(int64_t server) {
+    fr_http_server_state_t *srv = fr_http_state(server);
+    if (!srv || !srv->response) return;
+    serve_loop(&(http_worker_ctx_t){(int)server, srv, NULL, 0});
+}
+
 void fr_http_serve_mt(int64_t server, int64_t threads) {
-    if (server < 0 || server >= FR_HTTP_MAX_SERVERS) return;
-    fr_http_server_state_t *srv = &g_servers[server];
-    if (!srv->cached_resp || srv->cached_len == 0) return;
-    fr_http_spawn_workers(server, srv, threads, http_serve_event_loop);
+    fr_http_serve_workers(server, threads, 0, 0);
 }
 
 void fr_http_serve_hybrid(int64_t server, int64_t threads) {
-    if (server < 0 || server >= FR_HTTP_MAX_SERVERS) return;
-    fr_http_server_state_t *srv = &g_servers[server];
-    if (!srv->cached_resp || srv->cached_len == 0) return;
-
-    int cpus = fr_http_default_cpu_count();
-    if (cpus < 1) cpus = 1;
-    int pool_workers = (int)(threads > 0 ? threads : cpus);
-
-    g_http_sched = fr_scheduler_create(pool_workers);
-    if (!g_http_sched) {
-        fr_http_serve_mt(server, threads);
-        return;
-    }
-    fr_scheduler_start(g_http_sched);
-    fr_http_spawn_workers(server, srv, 0, http_serve_event_loop);
+    int pool = threads > 0 ? (int)threads : fr_http_default_cpu_count();
+    fr_http_serve_workers(server, 0, pool, 0);
 }
 
 int fr_http_has_sendfile(void) {

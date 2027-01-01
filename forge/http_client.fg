@@ -1,0 +1,27 @@
+// HTTP requests with the status and errors, for example
+//   match http_client.http_request("GET", "https://example.org/", [], "", 5000) {
+//       Result.Ok(response) => { println(response.status, " ", response.body); }
+//       Result.Err(e) => { println(e.message); }
+//   }
+// The limits and the error codes are in the language specification.
+
+import http;
+import strings;
+
+// headers holds the header lines as received, each ending in "\r\n".
+struct HttpResponse { status: int; headers: string; body: string; }
+
+// Each header is one "Name: value" line. timeout_ms covers the whole request.
+// Direct calls in a coroutine body run on the 16-thread offload pool and suspend
+// the coroutine; calls in helper functions or native main block the calling thread
+// (including host resolution via getaddrinfo).
+fn http_request(method: string, url: string, headers: [string], body: string,
+                timeout_ms: int): Result<HttpResponse, Error> {
+    let parts = http_exchange(method, url, headers, body, timeout_ms)?;
+    match str_to_int(parts[0]) {
+        Option.Some(status) => {
+            return Result.Ok(HttpResponse { status: status, headers: parts[1], body: parts[2] });
+        }
+        Option.None => { panic("HTTP status is not a number"); }
+    }
+}

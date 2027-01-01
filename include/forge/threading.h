@@ -28,8 +28,10 @@ typedef int64_t (*fr_threading_fn2_t)(int64_t, int64_t);
 
 /* A negative result means the callback was not started or queued. */
 int64_t fr_threading_spawn(fr_threading_fn1_t fn, int64_t arg);
+int64_t fr_threading_spawn_detached(fr_threading_fn1_t fn, int64_t arg);
 void fr_threading_spawn_indexed(fr_threading_fn2_t fn, int64_t count);
 int64_t fr_threading_join(int64_t handle);
+int fr_thread_join_result(int64_t handle, int64_t *out);
 void fr_threading_join_all(void);
 
 /* When a hybrid scheduler is running, spawn routes to its worker pool. */

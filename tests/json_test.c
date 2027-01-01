@@ -37,7 +37,116 @@ static void invalid_case(const char *raw) {
     assert(strcmp(fr_json_get_string(json,"value"),"")==0 && errno==EINVAL);
     fr_arena_reset(fr_arena_tls());
 }
+static char message[128];
+static int64_t code;
+/* Exact-size copies let AddressSanitizer see a read past the terminator. */
+static char *exact(const char *text, size_t length) {
+    char *copy = malloc(length + 1);
+    assert(copy);
+    memcpy(copy, text, length);
+    copy[length] = '\0';
+    return copy;
+}
+static int64_t parse(const char *text, size_t length) {
+    const char **items = NULL, *error = NULL;
+    char *json = exact(text, length);
+    code = 0;
+    int64_t count = fr_json_tokens(json, &items, &code, &error);
+    assert((count < 0) == (code != 0) && !error == !code);
+    if (error) snprintf(message, sizeof(message), "%s", error);
+    free(json);
+    fr_arena_reset(fr_arena_tls());
+    return code;
+}
+static int64_t try_int(const char *json, const char *key, int64_t *n) {
+    const char *error = "";
+    code = 0;
+    assert(fr_json_try_get_int(json, key, n, &code, &error) == !code);
+    return code;
+}
+static void checked_access(void) {
+    static const char *const valid[] = {
+        "null", "-0", "0.5", "-1.5e+10", "1E2", "[]", "{}", " [ ] ", "\"\"", "{\"\":{\"a\":[1,2,{}]}}\r\n",
+        "\"\\\"\\\\\\/\\b\\f\\n\\r\\t\\u00e9\\uD83D\\uDE00\"", "[true,false,null,\"한글😀\\u0041\",{\"k\" : -12.25e-3 , \"l\":[[]]}]",
+        "{\"a\":1,\"a\":2}", "\"\x7f\"", "9223372036854775808", "1e999"};
+    for (size_t i = 0; i < sizeof(valid) / sizeof(*valid); i++) {
+        size_t length = strlen(valid[i]);
+        assert(parse(valid[i], length) == 0);
+        /* Every prefix of a bracketed or quoted document is incomplete. */
+        if (!strchr("{[\"", *valid[i])) continue;
+        while (length && strchr(" \r\n", valid[i][length - 1])) length--;
+        while (length--) assert(parse(valid[i], length) == FR_JSON_MALFORMED);
+    }
+    static const char *const malformed[] = {
+        "", " ", "nul", "nulll", "True", "NaN", "Infinity", "-Infinity", "-", "+1", "01", "-01", "1.", ".5", "1e", "1e+",
+        "0x1", "1 2", "[1,]", "[,1]", "[1 2]", "[1]]", "[}", "{]", "{\"a\"}", "{\"a\":}", "{\"a\":1,}", "{\"a\" 1}",
+        "{\"a\"::1}", "{a:1}", "{1:1}", "{,}", "{\"a\":1 \"b\":2}", "[\"a\":1]", ",", ":", "\"", "\"\\\"", "\"\\x\"",
+        "\"\\u12g4\"", "\"\\u123\"", "\"a\nb\"", "\"\x01\"", "\"\x1f\"", "'a'", "[1]//", "\xef\xbb\xbf[]", "\f1",
+        "\"\x80\"", "\"\xc0\xaf\"", "\"\xed\xa0\x80\"", "\"\xf4\x90\x80\x80\"", "\"\xe2\x82\"", "\"\xf0\x9f"};
+    for (size_t i = 0; i < sizeof(malformed) / sizeof(*malformed); i++)
+        assert(parse(malformed[i], strlen(malformed[i])) == FR_JSON_MALFORMED);
+    assert(parse("[\"한\" 1]", 9) == FR_JSON_MALFORMED && strcmp(message, "malformed JSON at byte 7") == 0);
+    static const char *const unfit[] = {"\"\\ud800\"", "\"\\udc00\\ud800\"", "\"\\ud800\\u0041\"", "[\"\\u0000\"]", "{\"\\uDFFF\":1}"};
+    for (size_t i = 0; i < sizeof(unfit) / sizeof(*unfit); i++)
+        assert(parse(unfit[i], strlen(unfit[i])) == FR_JSON_OUT_OF_RANGE);
+
+    char deep[2 * FR_JSON_MAX_DEPTH + 3];
+    for (int depth = FR_JSON_MAX_DEPTH; depth <= FR_JSON_MAX_DEPTH + 1; depth++) {
+        memset(deep, '[', (size_t)depth);
+        memset(deep + depth, ']', (size_t)depth);
+        assert(parse(deep, 2 * (size_t)depth) == (depth == FR_JSON_MAX_DEPTH ? 0 : FR_JSON_OUT_OF_RANGE));
+        assert(parse(deep, (size_t)depth) == (depth == FR_JSON_MAX_DEPTH ? FR_JSON_MALFORMED : FR_JSON_OUT_OF_RANGE));
+    }
+
+    const char *text, *error;
+    int64_t n = 7;
+    double x = 7;
+    int flag = 7;
+    assert(!try_int("{\"a\":-9223372036854775808}", "a", &n) && n == INT64_MIN);
+    assert(!try_int("{\"a\":9223372036854775807}", "a", &n) && n == INT64_MAX);
+    assert(!try_int("{\"\\u0061\":1,\"a\":2}", "a", &n) && n == 1);
+    n = 7;
+    assert(try_int("{\"a\":9223372036854775808}", "a", &n) == FR_JSON_OUT_OF_RANGE);
+    assert(try_int("{\"a\":99999999999999999999}", "a", &n) == FR_JSON_OUT_OF_RANGE);
+    assert(try_int("{\"a\":1.9}", "a", &n) == FR_JSON_WRONG_TYPE && try_int("{\"a\":1e3}", "a", &n) == FR_JSON_WRONG_TYPE);
+    assert(try_int("{\"a\":\"1\"}", "a", &n) == FR_JSON_WRONG_TYPE && try_int("{\"a\":[]}", "a", &n) == FR_JSON_WRONG_TYPE);
+    assert(try_int("[1]", "a", &n) == FR_JSON_WRONG_TYPE && try_int("{}", "a", &n) == FR_JSON_MISSING);
+    assert(try_int("{\"b\":{\"a\":1},\"c\":\"a\"}", "a", &n) == FR_JSON_MISSING);
+    /* A readable member does not excuse a malformed document. */
+    assert(try_int("{\"a\":1", "a", &n) == FR_JSON_MALFORMED && try_int("{\"a\":1}x", "a", &n) == FR_JSON_MALFORMED);
+    assert(try_int(NULL, NULL, &n) == FR_JSON_MALFORMED && n == 7);
+    assert(fr_json_try_get_float("{\"a\":3}", "a", &x, &code, &error) && x == 3);
+    assert(!fr_json_try_get_float("{\"a\":1e400}", "a", &x, &code, &error) && code == FR_JSON_OUT_OF_RANGE && x == 3);
+    assert(fr_json_try_get_bool("{\"a\":true}", "a", &flag, &code, &error) && flag == 1);
+    assert(fr_json_try_get_bool("{\"a\":false}", "a", &flag, &code, &error) && flag == 0);
+    assert(!fr_json_try_get_bool("{\"a\":1}", "a", &flag, &code, &error) && code == FR_JSON_WRONG_TYPE);
+    assert(fr_json_try_get_string("{\"a\":\"\\uD83D\\uDE00\\n\"}", "a", &text, &code, &error) && strcmp(text, "😀\n") == 0);
+    assert(!fr_json_try_get_string("{\"a\":\"\\ud83d\"}", "a", &text, &code, &error) && code == FR_JSON_OUT_OF_RANGE);
+    assert(!fr_json_try_get_string("{\"a\":null}", "a", &text, &code, &error) && code == FR_JSON_WRONG_TYPE);
+
+    const char **items;
+    static const char *const tokens[] = {"{", "\"", "a", "[", "i", "-1", "d", "2.50", "t", "f", "n", "]", "\"", "]", "\"", "", "}"};
+    int64_t count = fr_json_tokens("{\"a\":[-1,2.50,true,false,null],\"]\":\"\"}", &items, &code, &error);
+    assert(count == sizeof(tokens) / sizeof(*tokens));
+    for (int64_t i = 0; i < count; i++) assert(strcmp(items[i], tokens[i]) == 0);
+
+    assert(fr_json_quote("한\"\\\n\x01", &text, &code, &error) && strcmp(text, "\"한\\\"\\\\\\n\\u0001\"") == 0);
+    assert(fr_json_quote(NULL, &text, &code, &error) && strcmp(text, "\"\"") == 0);
+    assert(!fr_json_quote("a\xed\xa0\x80", &text, &code, &error) && code == FR_JSON_OUT_OF_RANGE);
+#ifdef FORGE_TEST_ARENA_FAILURE
+    /* Failures inside fr_arena_strdup are not wrapped, so messages still work. */
+    fail_allocation = 1;
+    assert(fr_json_tokens("[1]", &items, &code, &error) == -1 && code == FR_JSON_NO_MEMORY);
+    assert(try_int("{\"a\":1}", "a", &n) == FR_JSON_NO_MEMORY && try_int("{\"\\u0061\":1}", "a", &n) == FR_JSON_NO_MEMORY);
+    assert(!fr_json_try_get_float("{\"a\":1}", "a", &x, &code, &error) && code == FR_JSON_NO_MEMORY);
+    assert(!fr_json_try_get_string("{\"a\":\"\"}", "a", &text, &code, &error) && code == FR_JSON_NO_MEMORY);
+    assert(!fr_json_quote("a", &text, &code, &error) && code == FR_JSON_NO_MEMORY);
+    fail_allocation = 0;
+#endif
+    fr_arena_reset(fr_arena_tls());
+}
 int main(void) {
+    checked_access();
 #ifdef FORGE_TEST_ARENA_FAILURE
     fail_allocation = 1;
     errno = 0;

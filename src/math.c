@@ -38,3 +38,31 @@ int64_t fr_pow_i(int64_t base, int64_t exp) {
     memcpy(&value, &result, sizeof(value));
     return value;
 }
+
+double fr_sqrt(double x) { return sqrt(x); }
+double fr_pow(double base, double exp) { return pow(base, exp); }
+double fr_floor(double x) { return floor(x); }
+double fr_ceil(double x) { return ceil(x); }
+double fr_round(double x) { return round(x); }
+double fr_sin(double x) { return sin(x); }
+double fr_cos(double x) { return cos(x); }
+double fr_tan(double x) { return tan(x); }
+double fr_exp(double x) { return exp(x); }
+double fr_log(double x) { return log(x); }
+
+double fr_min_f(double a, double b) {
+    if (isnan(a) || isnan(b)) return a + b;
+    return a < b || (a == b && signbit(a)) ? a : b;
+}
+
+double fr_max_f(double a, double b) {
+    if (isnan(a) || isnan(b)) return a + b;
+    return a > b || (a == b && !signbit(a)) ? a : b;
+}
+
+int fr_float_to_int(double x, int64_t *out) {
+    /* Both bounds are exact doubles; INT64_MAX is not. */
+    if (!(x >= -0x1p63 && x < 0x1p63)) return 0;
+    *out = (int64_t)x;
+    return 1;
+}

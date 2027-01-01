@@ -19,6 +19,9 @@ int64_t fr_os_command(const char *program);
 int64_t fr_os_command_arg(int64_t handle, const char *arg);
 int64_t fr_os_command_run(int64_t handle);
 void fr_os_command_free(int64_t handle);
+int fr_os_try_command_run(int64_t handle, int64_t *out, int64_t *err_code, const char **err_msg);
+struct fr_coro;
+int fr_os_try_command_run_coro(struct fr_coro *coro, int64_t handle, int64_t *out, int64_t *err_code, const char **err_msg, int *ok);
 
 /* Arena-owned paths, or NULL on failure. temp_file creates a closed, empty file
  * which the caller removes. executable_path supports Linux, macOS and Windows;

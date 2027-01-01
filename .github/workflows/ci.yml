@@ -75,10 +75,10 @@ jobs:
           ref: ${{ steps.runtime.outputs.revision }}
           path: runtime
       - run: cmake -S stdlib -B build -DCMAKE_C_COMPILER=clang -DCMAKE_BUILD_TYPE=RelWithDebInfo -DFORGE_FUZZ=ON -DBUILD_TESTING=OFF -DFORGE_RUNTIME_SOURCE_DIR="$GITHUB_WORKSPACE/runtime"
-      - run: cmake --build build --target fuzz_json fuzz_http_request fuzz_http_client_prepare -j2
+      - run: cmake --build build --target fuzz_json fuzz_http_request fuzz_http_client_prepare fuzz_http_client_response -j2
       - name: Fuzz each target for 60 seconds
         run: |
-          for target in fuzz_json fuzz_http_request fuzz_http_client_prepare; do
+          for target in fuzz_json fuzz_http_request fuzz_http_client_prepare fuzz_http_client_response; do
             mkdir -p "$RUNNER_TEMP/$target"
             cp "stdlib/tests/fuzz/corpus/$target"/* "$RUNNER_TEMP/$target/"
             build/bin/$target "$RUNNER_TEMP/$target" -max_total_time=60 -artifact_prefix="$RUNNER_TEMP/$target-"

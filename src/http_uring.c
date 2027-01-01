@@ -5,125 +5,98 @@
 #include "forge/http.h"
 #include "http_internal.h"
 #include "forge/platform.h"
-#include "forge/tcp.h"
-#include "forge/thread.h"
-#include "forge_runtime.h"
-#include <stdlib.h>
-#include <string.h>
 
 #if defined(FORGE_HAS_IO_URING) && defined(FORGE_OS_LINUX)
 
 #include <errno.h>
-#include <fcntl.h>
-#include <signal.h>
 #include <liburing.h>
-#include <unistd.h>
+#include <poll.h>
+#include <stdlib.h>
+#include <sys/socket.h>
 
-#define URING_QUEUE_DEPTH 64
-#define URING_QUEUE_HIGH_WATER 1024
-
-static fr_scheduler_t *g_uring_sched;
-
-static int uring_wait_cqe(struct io_uring *ring, struct io_uring_cqe **cqe_out) {
-    for (;;) {
-        struct io_uring_cqe *cqe = NULL;
-        int ret = io_uring_wait_cqe(ring, &cqe);
-        if (ret == 0 && cqe) {
-            *cqe_out = cqe;
-            return 0;
-        }
-        if (ret == -EINTR) continue;
-        return -1;
-    }
-}
-
-static int uring_accept_one(struct io_uring *ring, int listen_fd) {
-    struct io_uring_sqe *sqe = io_uring_get_sqe(ring);
-    if (!sqe) return -1;
-    io_uring_prep_accept(sqe, listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
-    io_uring_sqe_set_data(sqe, (void *)1);
-    if (io_uring_submit(ring) < 0) return -1;
-    struct io_uring_cqe *cqe = NULL;
-    if (uring_wait_cqe(ring, &cqe) < 0) return -1;
-    int res = cqe->res;
-    io_uring_cqe_seen(ring, cqe);
-    return res;
-}
-
-typedef struct {
-    int client;
-    fr_http_server_state_t *srv;
-} uring_serve_ctx_t;
-
-static void uring_serve_task(void *arg) {
-    uring_serve_ctx_t *ctx = (uring_serve_ctx_t *)arg;
-    if (!ctx) return;
-    int client = ctx->client;
-    fr_http_server_state_t *srv = ctx->srv;
-    free(ctx);
-
-    if (fr_sock_set_blocking(client) != 0 ||
-        fr_sock_set_timeout(client, 5000) != 0 ||
-        fr_http_discard_headers(client) < 0 ||
-        fr_http_send_prepared(client, srv) < 0) {
-        fr_sock_close(client);
-        return;
-    }
-    fr_sock_close(client);
-}
-
-static int submit_uring_client(fr_http_server_state_t *srv, int client) {
-    if (!g_uring_sched ||
-        fr_sched_pool_queued(g_uring_sched) >= URING_QUEUE_HIGH_WATER) {
-        fr_sock_close(client);
-        return -1;
-    }
-    uring_serve_ctx_t *ctx = (uring_serve_ctx_t *)malloc(sizeof(*ctx));
-    if (!ctx) {
-        fr_sock_close(client);
-        return -1;
-    }
-    ctx->client = client;
-    ctx->srv = srv;
-    if (fr_sched_pool_submit(g_uring_sched, uring_serve_task, ctx) != 0) {
-        free(ctx);
-        fr_sock_close(client);
-        return -1;
-    }
-    return 0;
-}
-
-static void http_uring_event_loop(int listen_fd, fr_http_server_state_t *srv) {
-    fr_http_tune_server();
+/* One accept at a time, linked behind a readiness poll because an accept on a
+ * nonblocking listener completes at once with EAGAIN. The ring descriptor
+ * stands in for the listener in the pending table's poll set. */
+struct fr_http_uring {
     struct io_uring ring;
-    if (io_uring_queue_init(URING_QUEUE_DEPTH, &ring, 0) < 0) {
-        fr_http_epoll_event_loop(listen_fd, srv);
-        return;
-    }
-    fr_sock_set_nonblocking(listen_fd);
+    int listener, armed;
+};
+enum { READY = 1, ACCEPTED, CANCELLED };
 
-    for (;;) {
-        int client = uring_accept_one(&ring, listen_fd);
-        if (client < 0) continue;
-        submit_uring_client(srv, client);
+fr_http_uring_t *fr_http_uring_open(int listener) {
+    fr_http_uring_t *u = malloc(sizeof(*u));
+    if (!u) return NULL;
+    if (io_uring_queue_init(4, &u->ring, 0) < 0) {
+        free(u);
+        return NULL;
     }
+    u->listener = listener;
+    u->armed = 0;
+    return u;
+}
+
+int fr_http_uring_fd(const fr_http_uring_t *u) {
+    return u->ring.ring_fd;
+}
+
+int fr_http_uring_arm(fr_http_uring_t *u) {
+    if (u->armed) return 0;
+    struct io_uring_sqe *ready = io_uring_get_sqe(&u->ring);
+    struct io_uring_sqe *sqe = io_uring_get_sqe(&u->ring);
+    if (!ready || !sqe) return -1;
+    io_uring_prep_poll_add(ready, u->listener, POLLIN);
+    io_uring_sqe_set_data(ready, (void *)READY);
+    io_uring_sqe_set_flags(ready, IOSQE_IO_LINK);
+    io_uring_prep_accept(sqe, u->listener, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    io_uring_sqe_set_data(sqe, (void *)ACCEPTED);
+    int submitted = io_uring_submit(&u->ring);
+    u->armed = submitted == 2;
+    return u->armed ? 0 : -1;
+}
+
+/* Consumes one completion; returns 1 if it was the accept's. */
+static int take(fr_http_uring_t *u, struct io_uring_cqe *cqe, int *result) {
+    int accepted = io_uring_cqe_get_data(cqe) == (void *)ACCEPTED;
+    if (accepted) {
+        *result = cqe->res;
+        u->armed = 0;
+    }
+    io_uring_cqe_seen(&u->ring, cqe);
+    return accepted;
+}
+
+int fr_http_uring_accept(fr_http_uring_t *u) {
+    struct io_uring_cqe *cqe;
+    int result = -EAGAIN;
+    while (io_uring_peek_cqe(&u->ring, &cqe) == 0 && !take(u, cqe, &result)) {}
+    if (result >= 0) return result;
+    errno = -result;
+    return -1;
+}
+
+void fr_http_uring_close(fr_http_uring_t *u) {
+    /* Wait out the accept: it holds the listener open and may own a client. */
+    struct io_uring_sqe *sqe = u->armed ? io_uring_get_sqe(&u->ring) : NULL;
+    if (sqe) {
+        io_uring_prep_cancel(sqe, (void *)READY, 0);
+        io_uring_sqe_set_data(sqe, (void *)CANCELLED);
+        int ok = io_uring_submit(&u->ring) == 1, client = -1;
+        while (ok && u->armed) {
+            struct io_uring_cqe *cqe;
+            int err = io_uring_wait_cqe(&u->ring, &cqe);
+            if (err == -EINTR) continue;
+            if (err) break;
+            take(u, cqe, &client);
+        }
+        if (client >= 0) fr_sock_close(client);
+    }
+    io_uring_queue_exit(&u->ring);
+    free(u);
 }
 
 void fr_http_serve_uring(int64_t server, int64_t threads) {
-    if (server < 0) return;
-    fr_http_server_state_t *srv = fr_http_state(server);
-    if (!srv || !srv->cached_resp || srv->cached_len == 0) return;
-
-    int cpus = fr_http_default_cpu_count();
-    if (cpus < 1) cpus = 1;
-    int workers = threads > 0 ? (int)threads : cpus * 2;
-    g_uring_sched = fr_scheduler_create(workers);
-    if (!g_uring_sched) {
-        fr_http_serve_mt(server, threads);
-        return;
-    }
-    fr_scheduler_start(g_uring_sched);
-    fr_http_spawn_workers(server, srv, threads, http_uring_event_loop);
+    int pool = threads > 0 ? (int)threads : fr_http_default_cpu_count() * 2;
+    fr_http_serve_workers(server, threads, pool, FR_HTTP_URING);
 }
 
 #else
@@ -131,5 +104,12 @@ void fr_http_serve_uring(int64_t server, int64_t threads) {
 void fr_http_serve_uring(int64_t server, int64_t threads) {
     fr_http_serve_mt(server, threads);
 }
+
+/* Without a ring the pending table polls the listener itself. */
+fr_http_uring_t *fr_http_uring_open(int listener) { (void)listener; return NULL; }
+int fr_http_uring_fd(const fr_http_uring_t *u) { (void)u; return -1; }
+int fr_http_uring_arm(fr_http_uring_t *u) { (void)u; return -1; }
+int fr_http_uring_accept(fr_http_uring_t *u) { (void)u; return -1; }
+void fr_http_uring_close(fr_http_uring_t *u) { (void)u; }
 
 #endif

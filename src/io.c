@@ -1,6 +1,7 @@
 #include "forge/io.h"
 #include "forge/arena.h"
 #include "text_buffer.h"
+#include "error_util.h"
 #include <errno.h>
 #include <limits.h>
 #include <stdio.h>
@@ -149,3 +150,23 @@ char *fr_io_read_fd(int64_t fd, int64_t max_bytes) {
 int64_t fr_io_stdin_fd(void) { return 0; }
 int64_t fr_io_stdout_fd(void) { return 1; }
 int64_t fr_io_stderr_fd(void) { return 2; }
+
+int fr_io_try_read_line(const char **out, int64_t *err_code, const char **err_msg) {
+    char buf[4096];
+    errno = 0;
+    if (!fgets(buf, sizeof(buf), stdin)) {
+        if (ferror(stdin)) {
+            int e = errno ? errno : EIO;
+            fr_set_err(err_code, err_msg, e, NULL);
+        } else {
+            fr_set_err(err_code, err_msg, 0, "end of file");
+        }
+        return 0;
+    }
+    size_t len = strlen(buf);
+    while (len && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) --len;
+    char *copy = io_copy(buf, len);
+    if (!copy) { fr_set_err(err_code, err_msg, ENOMEM, "out of memory"); return 0; }
+    if (out) *out = copy;
+    return 1;
+}

@@ -3,6 +3,7 @@
 #endif
 
 #include "forge/docstore.h"
+#include "text_buffer.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -87,6 +88,10 @@ const char *fr_doc_get(const char *uri) {
     if (!found) return "";
     recent = idx;
     return g_docs[idx].text;
+}
+
+char *fr_doc_get_text(const char *uri) {
+    return text_copy(fr_doc_get(uri));
 }
 
 int64_t fr_doc_remove(const char *uri) {

@@ -4,6 +4,7 @@
 
 #include "forge/process.h"
 #include "os_internal.h"
+#include "text_buffer.h"
 #include <errno.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -236,6 +237,10 @@ const char *fr_proc_output(void) {
     return g_proc_output ? g_proc_output : g_proc_empty;
 }
 
+char *fr_proc_output_text(void) {
+    return text_copy(fr_proc_output());
+}
+
 /* Opaque generation handles prevent a late cancel from targeting a reused slot.
  * These primitives have no knowledge of editors, documents or JSON-RPC. */
 #define FR_ASYNC_JOBS 4
@@ -448,3 +453,6 @@ const char *fr_proc_stdout(int64_t h) { (void)h; return ""; }
 const char *fr_proc_stderr(int64_t h) { (void)h; return ""; }
 int64_t fr_proc_release(int64_t h) { (void)h; return 0; }
 #endif
+
+char *fr_proc_stdout_text(int64_t h) { return text_copy(fr_proc_stdout(h)); }
+char *fr_proc_stderr_text(int64_t h) { return text_copy(fr_proc_stderr(h)); }
