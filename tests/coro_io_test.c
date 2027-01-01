@@ -356,6 +356,7 @@ static void test_fs_offload_coro(void) {
 }
 
 int main(void) {
+    fr_net_init();
     test_thread_join_result_standalone();
     test_thread_join_result_pool();
     test_http_accept_siblings_pending_and_close();
